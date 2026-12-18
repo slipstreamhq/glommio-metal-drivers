@@ -1,0 +1,7 @@
+/target
+Cargo.lock
+qemu-drivers-smoke/target
+qemu-drivers-smoke/Cargo.lock
+*.img
+*.efi
+*.log
