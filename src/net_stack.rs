@@ -50,6 +50,33 @@ impl StaticFallbackIpv4 {
     }
 }
 
+/// Reusable per-connection idle and Slowloris timeout budgets (in milliseconds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnTimeoutConfig {
+    /// Maximum time allowed for a TLS 1.3 handshake to complete (default `5_000` ms).
+    pub tls_handshake_ms: u64,
+    /// Maximum time allowed for a client to deliver complete HTTP request headers
+    /// before Slowloris eviction (default `5_000` ms).
+    pub http_header_ms: u64,
+    /// Maximum time allowed for a stalled client to drain a queued HTTP response
+    /// (default `10_000` ms).
+    pub write_stall_ms: u64,
+    /// Maximum idle period with zero RX/TX activity on an upgraded WebSocket
+    /// before closing the connection (default `60_000` ms).
+    pub ws_idle_ms: u64,
+}
+
+impl Default for ConnTimeoutConfig {
+    fn default() -> Self {
+        Self {
+            tls_handshake_ms: 5_000,
+            http_header_ms: 5_000,
+            write_stall_ms: 10_000,
+            ws_idle_ms: 60_000,
+        }
+    }
+}
+
 /// Configuration for [`MetalNetStack`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetStackConfig {

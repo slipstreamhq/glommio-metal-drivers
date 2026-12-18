@@ -23,6 +23,8 @@ pub mod pci;
 pub mod probe;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "tls")]
+pub mod tls;
 pub mod virtio;
 
 #[cfg(feature = "smoltcp")]
@@ -32,7 +34,13 @@ pub use crate::net_smoltcp::{
 };
 #[cfg(feature = "metal-net")]
 pub use crate::net_stack::{
-    IpChange, MetalNetStack, NetPollOutcome, NetStackConfig, StaticFallbackIpv4,
+    ConnTimeoutConfig, IpChange, MetalNetStack, NetPollOutcome, NetStackConfig, StaticFallbackIpv4,
+};
+#[cfg(feature = "tls")]
+pub use crate::tls::{
+    MetalTimeProvider, MetalTlsSession, TLS13_AES_128_GCM_SHA256, TLS13_CHACHA20_POLY1305_SHA256,
+    TlsPollStatus, build_tls13_server_config, fill_metal_random, generate_self_signed_ed25519,
+    metal_crypto_provider, seed_metal_rng,
 };
 pub use crate::{
     ena::{
@@ -67,5 +75,9 @@ pub use crate::{
 pub use glommio_metal_hal;
 #[cfg(feature = "metal-net")]
 pub use glommio_metal_runtime;
+#[cfg(feature = "tls")]
+pub use rustls;
+#[cfg(feature = "tls")]
+pub use rustls_pki_types;
 #[cfg(feature = "smoltcp")]
 pub use smoltcp;
