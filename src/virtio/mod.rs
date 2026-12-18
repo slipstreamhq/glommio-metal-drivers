@@ -224,6 +224,27 @@ impl VirtioPciTransport {
         Some(unsafe { ptr::read_volatile(p) })
     }
 
+    /// Reads a little-endian `u16` from the device-specific configuration window.
+    #[inline]
+    pub fn read_device_cfg_u16(&self, offset: usize) -> Option<u16> {
+        if self.device_cfg_base == 0 || offset + 2 > (self.device_cfg_len as usize) {
+            return None;
+        }
+        let p = ptr::with_exposed_provenance::<u16>(self.device_cfg_base + offset);
+        // SAFETY: `offset + 2 <= device_cfg_len` within mapped device config BAR.
+        Some(unsafe { ptr::read_volatile(p) })
+    }
+
+    /// Reads the 64-bit device feature bitmask without resetting the device.
+    #[inline]
+    pub fn read_device_features(&self) -> u64 {
+        self.common_write_u32(common_reg::DEVICE_FEATURE_SELECT, 0);
+        let lo = self.common_read_u32(common_reg::DEVICE_FEATURE);
+        self.common_write_u32(common_reg::DEVICE_FEATURE_SELECT, 1);
+        let hi = self.common_read_u32(common_reg::DEVICE_FEATURE);
+        u64::from(lo) | (u64::from(hi) << 32)
+    }
+
     /// Reads a little-endian `u64` from the device-specific configuration window
     /// as two 32-bit reads.
     #[inline]

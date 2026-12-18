@@ -903,3 +903,107 @@ fn pure_rust_no_std_tls13_handshake_x509_verification_and_data_exchange() {
         b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok\n"
     );
 }
+
+#[test]
+fn io_topology_policy_auto_selects_mq_sq_dedicated_and_sq_shared() {
+    use alloc::vec::Vec;
+
+    use crate::{
+        HardwareIoCaps, IoTopologyPolicy, MAX_IO_TOPOLOGY_QUEUES, MsixRoute, ResolvedIoMode,
+        resolve_io_topology,
+    };
+
+    let slot_to_vec = |slot: u8| -> Option<u8> { (slot < 64).then_some(0x40 + slot) };
+
+    // 1. Multi-core + multi-queue VirtIO-Net + 8 MSI-X vectors => `mq-per-core` (1-to-1 per-core queues + vectors).
+    let mut mq_caps = HardwareIoCaps::new(vec![0, 2, 4, 6]);
+    mq_caps.nic_max_queues = 4;
+    mq_caps.nic_msix_vectors = 8;
+    mq_caps.nvme_present = true;
+    let mq = resolve_io_topology(IoTopologyPolicy::Auto, &mq_caps, slot_to_vec);
+    assert_eq!(mq.mode, ResolvedIoMode::MultiQueuePerCore);
+    assert_eq!(mq.label(), "mq-per-core");
+    assert_eq!(mq.net_queue_count, 4);
+    assert!(mq.uses_multi_queue_net());
+    assert!(!mq.is_dedicated_io_core());
+    assert_eq!(mq.net_irq_slots, vec![0, 1, 2, 3]);
+    assert_eq!(
+        mq.net_msix_routes,
+        vec![
+            MsixRoute::new(0, 0x40),
+            MsixRoute::new(2, 0x41),
+            MsixRoute::new(4, 0x42),
+            MsixRoute::new(6, 0x43),
+        ]
+    );
+    assert_eq!(mq.nvme_queue_count, 4);
+    assert_eq!(mq.compute_core_indices, vec![0, 1, 2, 3]);
+
+    // 2. 12 cores + single-queue NIC (e.g., QEMU SLIRP) => `sq-dedicated-io`:
+    //    Core 0 owns NIC IRQ + networking; Cores 1..12 run 11 IRQ-free compute shards!
+    let mut sq12_caps = HardwareIoCaps::new((0..12).collect());
+    sq12_caps.nic_max_queues = 1;
+    sq12_caps.nic_msix_vectors = 3;
+    let sq12 = resolve_io_topology(IoTopologyPolicy::Auto, &sq12_caps, slot_to_vec);
+    assert_eq!(sq12.mode, ResolvedIoMode::SingleQueueDedicatedIo);
+    assert_eq!(sq12.label(), "sq-dedicated-io");
+    assert!(sq12.is_dedicated_io_core());
+    assert!(!sq12.uses_multi_queue_net());
+    assert_eq!(sq12.net_queue_count, 1);
+    assert_eq!(sq12.net_irq_slots, vec![0]);
+    assert_eq!(sq12.net_msix_routes, vec![MsixRoute::new(0, 0x40)]);
+    assert_eq!(sq12.nvme_queue_count, 12);
+    assert_eq!(sq12.io_core_index, 0);
+    assert_eq!(sq12.compute_core_indices, (1..12).collect::<Vec<_>>());
+
+    // 3. 4 cores + single-queue NIC => `sq-shared-bsp` (Core 0 runs I/O + Shard 0 so 25% CPU isn't lost).
+    let mut sq4_caps = HardwareIoCaps::new(vec![0, 1, 2, 3]);
+    sq4_caps.nic_max_queues = 1;
+    sq4_caps.nic_msix_vectors = 3;
+    let sq4 = resolve_io_topology(IoTopologyPolicy::Auto, &sq4_caps, slot_to_vec);
+    assert_eq!(sq4.mode, ResolvedIoMode::SingleQueueShared);
+    assert_eq!(sq4.label(), "sq-shared-bsp");
+    assert!(!sq4.is_dedicated_io_core());
+    assert_eq!(sq4.net_queue_count, 1);
+    assert_eq!(sq4.compute_core_indices, vec![0, 1, 2, 3]);
+
+    // 4. AWS Nitro ENA with 5 MSI-X vectors (entry 0 reserved for Admin/AENQ => 4 usable RX vectors).
+    let mut ena_caps = HardwareIoCaps::new((0..8).collect());
+    ena_caps.nic_is_ena = true;
+    ena_caps.nic_max_queues = 8;
+    ena_caps.nic_msix_vectors = 5;
+    assert_eq!(ena_caps.usable_nic_msix_vectors(), 4);
+    let ena = resolve_io_topology(IoTopologyPolicy::Auto, &ena_caps, slot_to_vec);
+    assert_eq!(ena.mode, ResolvedIoMode::MultiQueuePerCore);
+    assert_eq!(ena.net_queue_count, 4);
+    assert_eq!(ena.net_msix_routes.len(), 4);
+    assert_eq!(ena.net_msix_routes[3], MsixRoute::new(3, 0x43));
+
+    // 5. Explicit `PollMode` disables NIC MSI-X routes while enabling multi-queue polling.
+    let poll = resolve_io_topology(IoTopologyPolicy::PollMode, &mq_caps, slot_to_vec);
+    assert_eq!(poll.mode, ResolvedIoMode::PollMode);
+    assert_eq!(poll.label(), "poll-mode");
+    assert_eq!(poll.net_queue_count, 4);
+    assert!(poll.net_msix_routes.is_empty());
+
+    // 6. 80-core machine caps NIC & NVMe queues at 64 (`DEVICE_IRQ_SLOTS`, vectors `0x40..=0x7F`).
+    let mut big_caps = HardwareIoCaps::new((0..80).collect());
+    big_caps.nic_max_queues = 80;
+    big_caps.nic_msix_vectors = 80;
+    let big = resolve_io_topology(IoTopologyPolicy::Auto, &big_caps, slot_to_vec);
+    assert_eq!(big.mode, ResolvedIoMode::MultiQueuePerCore);
+    assert_eq!(big.net_queue_count as usize, MAX_IO_TOPOLOGY_QUEUES);
+    assert_eq!(big.nvme_queue_count as usize, MAX_IO_TOPOLOGY_QUEUES);
+    assert_eq!(big.net_msix_routes.len(), 64);
+    assert_eq!(big.net_msix_routes[63], MsixRoute::new(63, 0x7F));
+
+    // 7. Single-vCPU explicit `SingleQueueDedicatedIo` gracefully falls back to `SingleQueueShared`.
+    let one_caps = HardwareIoCaps::new(vec![0]);
+    let one = resolve_io_topology(
+        IoTopologyPolicy::SingleQueueDedicatedIo,
+        &one_caps,
+        slot_to_vec,
+    );
+    assert_eq!(one.mode, ResolvedIoMode::SingleQueueShared);
+    assert_eq!(one.compute_core_indices, vec![0]);
+}

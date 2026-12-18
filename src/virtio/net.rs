@@ -27,6 +27,14 @@ pub const VIRTIO_NET_DEVICE_ID_TRANSITIONAL: u16 = 0x1000;
 
 /// Device has a given MAC address in its device config bytes `0..6`.
 const VIRTIO_NET_F_MAC: u64 = 1 << 5;
+/// Device provides a control virtqueue (`2 * max_virtqueue_pairs`).
+const VIRTIO_NET_F_CTRL_VQ: u64 = 1 << 17;
+/// Device supports multi-queue RX/TX pairs (`max_virtqueue_pairs` at cfg offset 8).
+const VIRTIO_NET_F_MQ: u64 = 1 << 22;
+
+const VIRTIO_NET_CTRL_MQ: u8 = 4;
+const VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET: u8 = 0;
+const VIRTIO_NET_OK: u8 = 0;
 
 /// VirtIO 1.0+ network packet header size (`12` bytes when `VIRTIO_F_VERSION_1`).
 pub const VIRTIO_NET_HDR_LEN: usize = 12;
@@ -320,10 +328,12 @@ impl VirtioNetTx {
 }
 
 /// Pure-Rust VirtIO 1.x network driver with pre-posted DMA RX rings,
-/// zero-copy DMA RX/TX pools, and optional PCIe MSI-X RX interrupts.
+/// zero-copy DMA RX/TX pools, multi-queue (`VIRTIO_NET_F_MQ`) support, and
+/// optional PCIe MSI-X RX interrupts.
 #[derive(Debug)]
 pub struct VirtioNet {
     mac: [u8; 6],
+    queue_index: u16,
     msix_enabled: bool,
     rx: VirtioNetRx,
     tx: VirtioNetTx,
@@ -336,6 +346,37 @@ impl VirtioNet {
         dev.vendor_id == VIRTIO_PCI_VENDOR_ID
             && (dev.device_id == VIRTIO_NET_DEVICE_ID_MODERN
                 || dev.device_id == VIRTIO_NET_DEVICE_ID_TRANSITIONAL)
+    }
+
+    /// Inspects the VirtIO-Net device's advertised maximum RX/TX queue pairs
+    /// (`VIRTIO_NET_F_MQ` + `VIRTIO_NET_F_CTRL_VQ`) without resetting the device.
+    ///
+    /// Returns `1` on single-queue devices.
+    ///
+    /// # Safety
+    ///
+    /// `dev`'s memory BARs must be mapped readable as MMIO via `direct_map`.
+    pub unsafe fn probe_max_queues<A: PciConfigAccess>(
+        access: &A,
+        dev: &PciDeviceInfo,
+        direct_map: DirectMapOffset,
+    ) -> u16 {
+        if !Self::matches(dev) {
+            return 1;
+        }
+        // SAFETY: Caller guarantees mapped MMIO BARs.
+        let Ok(transport) = (unsafe { VirtioPciTransport::from_pci(access, dev, direct_map) })
+        else {
+            return 1;
+        };
+        let feats = transport.read_device_features();
+        if (feats & (VIRTIO_NET_F_MQ | VIRTIO_NET_F_CTRL_VQ))
+            == (VIRTIO_NET_F_MQ | VIRTIO_NET_F_CTRL_VQ)
+        {
+            transport.read_device_cfg_u16(8).unwrap_or(1).max(1)
+        } else {
+            1
+        }
     }
 
     /// Initializes a poll-mode [`VirtioNet`] device on `dev`, allocates DMA
@@ -355,12 +396,8 @@ impl VirtioNet {
         unsafe { Self::init_with_msix(access, dev, direct_map, pages, None) }
     }
 
-    /// Initializes a [`VirtioNet`] device on `dev` and, when `rx_msix` is
-    /// `Some(route)`, enables PCIe MSI-X and binds the RX virtqueue (queue 0)
-    /// to `route` before asserting `QUEUE_ENABLE` and `DRIVER_OK`.
-    ///
-    /// Falls back cleanly to poll mode (`msix_enabled() == false`) if the PCI
-    /// function does not advertise MSI-X.
+    /// Initializes a single-queue [`VirtioNet`] device on `dev` and, when
+    /// `rx_msix` is `Some(route)`, enables PCIe MSI-X on queue 0.
     ///
     /// # Safety
     ///
@@ -374,12 +411,54 @@ impl VirtioNet {
         pages: &mut P,
         rx_msix: Option<MsixRoute>,
     ) -> Result<Self, VirtioError> {
+        let routes_buf;
+        let routes: &[MsixRoute] = match rx_msix {
+            Some(r) => {
+                routes_buf = [r];
+                &routes_buf
+            }
+            None => &[],
+        };
+        // SAFETY: Caller upholds MMIO BAR and IDT contracts.
+        let mut queues =
+            unsafe { Self::init_multi_queue(access, dev, direct_map, pages, 1, routes) }?;
+        Ok(queues.remove(0))
+    }
+
+    /// Initializes up to `desired_queues` independent per-core [`VirtioNet`]
+    /// RX/TX queue pairs (`VIRTIO_NET_F_MQ` + `VIRTIO_NET_F_CTRL_VQ`) with
+    /// optional per-queue PCIe MSI-X routes (`rx_msix_routes[i]` -> RX queue `2*i`).
+    ///
+    /// Gracefully falls back to 1 queue pair if the hypervisor does not
+    /// advertise `VIRTIO_NET_F_MQ` + `VIRTIO_NET_F_CTRL_VQ`, and falls back to
+    /// poll mode if MSI-X is unavailable.
+    ///
+    /// # Safety
+    ///
+    /// `dev`'s memory BARs (and MSI-X vector table BAR when `rx_msix_routes` is
+    /// non-empty) must be mapped writable as uncacheable MMIO via `direct_map`,
+    /// and valid IDT handlers must be installed for every vector in
+    /// `rx_msix_routes`.
+    pub unsafe fn init_multi_queue<A: PciConfigAccess, P: PageProvider>(
+        access: &A,
+        dev: &PciDeviceInfo,
+        direct_map: DirectMapOffset,
+        pages: &mut P,
+        desired_queues: u16,
+        rx_msix_routes: &[MsixRoute],
+    ) -> Result<Vec<Self>, VirtioError> {
         if !Self::matches(dev) {
             return Err(VirtioError::NotModernVirtio);
         }
+        let desired = desired_queues.max(1);
         // SAFETY: Caller guarantees mapped MMIO BARs.
         let transport = unsafe { VirtioPciTransport::from_pci(access, dev, direct_map)? };
-        let negotiated = transport.begin_init(VIRTIO_NET_F_MAC)?;
+        let req_features = if desired > 1 {
+            VIRTIO_NET_F_MAC | VIRTIO_NET_F_CTRL_VQ | VIRTIO_NET_F_MQ
+        } else {
+            VIRTIO_NET_F_MAC
+        };
+        let negotiated = transport.begin_init(req_features)?;
 
         let mut mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
         if (negotiated & VIRTIO_NET_F_MAC) != 0 {
@@ -390,67 +469,169 @@ impl VirtioNet {
             }
         }
 
-        // Enable PCIe MSI-X before programming `QUEUE_MSIX_VECTOR` (VirtIO 1.2 4.1.5.1.3).
-        let mut rx_msix_entry = None;
-        if let Some(route) = rx_msix {
-            // SAFETY: Caller guarantees mapped MSI-X BAR and installed IDT stub.
-            if unsafe { configure_msix(access, dev, direct_map, &[(0, route)]) }.is_ok() {
+        let mq_negotiated = (negotiated & (VIRTIO_NET_F_MQ | VIRTIO_NET_F_CTRL_VQ))
+            == (VIRTIO_NET_F_MQ | VIRTIO_NET_F_CTRL_VQ);
+        let max_pairs = if mq_negotiated {
+            transport.read_device_cfg_u16(8).unwrap_or(1).max(1)
+        } else {
+            1
+        };
+        let active_pairs = if mq_negotiated {
+            desired.min(max_pairs).max(1)
+        } else {
+            1
+        };
+
+        // Enable PCIe MSI-X before programming `QUEUE_MSIX_VECTOR` (VirtIO 1.2 §4.1.5.1.3).
+        let mut msix_entries: Vec<Option<u16>> = vec![None; usize::from(active_pairs)];
+        if !rx_msix_routes.is_empty() {
+            let count = rx_msix_routes.len().min(usize::from(active_pairs));
+            let mut pairs: Vec<(u16, MsixRoute)> = Vec::with_capacity(count);
+            for (i, &route) in rx_msix_routes.iter().take(count).enumerate() {
+                pairs.push((i as u16, route));
+            }
+            // SAFETY: Caller guarantees mapped MSI-X BAR and installed IDT stubs.
+            if unsafe { configure_msix(access, dev, direct_map, &pairs) }.is_ok() {
                 let _ = transport.set_config_msix_vector(VIRTIO_MSI_NO_VECTOR);
-                rx_msix_entry = Some(0);
+                for (i, slot) in msix_entries.iter_mut().take(count).enumerate() {
+                    *slot = Some(i as u16);
+                }
             }
         }
 
-        let rxq = SplitVirtqueue::new_with_msix(&transport, 0, pages, rx_msix_entry)?;
-        let txq = SplitVirtqueue::new_with_msix(&transport, 1, pages, None)?;
-
         let rx_pages = (RX_SLOTS * SLOT_STRIDE).div_ceil(PAGE_SIZE_4K as usize);
         let tx_pages = (TX_SLOTS * SLOT_STRIDE).div_ceil(PAGE_SIZE_4K as usize);
-        let (rx_pool_virt, rx_pool_phys) = pages
-            .alloc_pages(rx_pages)
-            .ok_or(VirtioError::OutOfMemory)?;
-        let (tx_pool_virt, tx_pool_phys) = pages
-            .alloc_pages(tx_pages)
-            .ok_or(VirtioError::OutOfMemory)?;
-        // SAFETY: Freshly allocated exclusive DMA pools.
-        unsafe {
-            ptr::write_bytes(rx_pool_virt.as_ptr(), 0, rx_pages * (PAGE_SIZE_4K as usize));
-            ptr::write_bytes(tx_pool_virt.as_ptr(), 0, tx_pages * (PAGE_SIZE_4K as usize));
+        let mut queues = Vec::with_capacity(usize::from(active_pairs));
+
+        for i in 0..active_pairs {
+            let rx_idx = i * 2;
+            let tx_idx = i * 2 + 1;
+            let rx_msix = msix_entries[usize::from(i)];
+            let rxq = SplitVirtqueue::new_with_msix(&transport, rx_idx, pages, rx_msix)?;
+            let txq = SplitVirtqueue::new_with_msix(&transport, tx_idx, pages, None)?;
+
+            let (rx_pool_virt, rx_pool_phys) = pages
+                .alloc_pages(rx_pages)
+                .ok_or(VirtioError::OutOfMemory)?;
+            let (tx_pool_virt, tx_pool_phys) = pages
+                .alloc_pages(tx_pages)
+                .ok_or(VirtioError::OutOfMemory)?;
+            // SAFETY: Freshly allocated exclusive DMA pools.
+            unsafe {
+                ptr::write_bytes(rx_pool_virt.as_ptr(), 0, rx_pages * (PAGE_SIZE_4K as usize));
+                ptr::write_bytes(tx_pool_virt.as_ptr(), 0, tx_pages * (PAGE_SIZE_4K as usize));
+            }
+
+            let mut tx_free_slots = Vec::with_capacity(TX_SLOTS);
+            for s in (0..TX_SLOTS as u16).rev() {
+                tx_free_slots.push(s);
+            }
+
+            let mut net = Self {
+                mac,
+                queue_index: i,
+                msix_enabled: rx_msix.is_some(),
+                rx: VirtioNetRx {
+                    rxq,
+                    rx_pool_virt,
+                    rx_pool_phys,
+                    rx_slot_by_desc: [0; MAX_QUEUE_SIZE as usize],
+                },
+                tx: VirtioNetTx {
+                    txq,
+                    tx_pool_virt,
+                    tx_pool_phys,
+                    tx_slot_by_desc: [0; MAX_QUEUE_SIZE as usize],
+                    tx_free_slots,
+                    tx_drop_scratch: Box::new([0u8; MAX_FRAME_LEN]),
+                    tx_drops: 0,
+                },
+            };
+
+            let post_count = RX_SLOTS.min(usize::from(net.rx.rxq.size()));
+            for slot in 0..post_count as u16 {
+                net.rx.post_rx_slot(slot)?;
+            }
+            queues.push(net);
         }
 
-        let mut tx_free_slots = Vec::with_capacity(TX_SLOTS);
-        for s in (0..TX_SLOTS as u16).rev() {
-            tx_free_slots.push(s);
-        }
-
-        let mut net = Self {
-            mac,
-            msix_enabled: rx_msix_entry.is_some(),
-            rx: VirtioNetRx {
-                rxq,
-                rx_pool_virt,
-                rx_pool_phys,
-                rx_slot_by_desc: [0; MAX_QUEUE_SIZE as usize],
-            },
-            tx: VirtioNetTx {
-                txq,
-                tx_pool_virt,
-                tx_pool_phys,
-                tx_slot_by_desc: [0; MAX_QUEUE_SIZE as usize],
-                tx_free_slots,
-                tx_drop_scratch: Box::new([0u8; MAX_FRAME_LEN]),
-                tx_drops: 0,
-            },
+        // Control VQ resides at queue index `2 * max_pairs` per VirtIO 1.2 §5.1.2.
+        let mut ctrl_vq = if active_pairs > 1 {
+            Some(SplitVirtqueue::new_with_msix(
+                &transport,
+                max_pairs * 2,
+                pages,
+                None,
+            )?)
+        } else {
+            None
         };
 
-        // Pre-post RX buffers before enabling DRIVER_OK, then ring RX doorbell.
-        let post_count = RX_SLOTS.min(usize::from(net.rx.rxq.size()));
-        for slot in 0..post_count as u16 {
-            net.rx.post_rx_slot(slot)?;
-        }
         transport.finish_init();
-        net.rx.rxq.notify();
 
-        Ok(net)
+        // Enable `active_pairs` via `VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET`.
+        if let Some(ctrl) = &mut ctrl_vq {
+            let mut mq_ok = false;
+            if let Some((cmd_virt, cmd_phys)) = pages.alloc_pages(1) {
+                // Layout inside 4 KiB page: [0..2] hdr, [16..18] vq_pairs, [32] ack.
+                let pair_le = active_pairs.to_le_bytes();
+                // SAFETY: Freshly allocated exclusive 4 KiB DMA page.
+                unsafe {
+                    ptr::write_bytes(cmd_virt.as_ptr(), 0, PAGE_SIZE_4K as usize);
+                    ptr::write_volatile(cmd_virt.as_ptr(), VIRTIO_NET_CTRL_MQ);
+                    ptr::write_volatile(cmd_virt.as_ptr().add(1), VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET);
+                    ptr::write_volatile(cmd_virt.as_ptr().add(16), pair_le[0]);
+                    ptr::write_volatile(cmd_virt.as_ptr().add(17), pair_le[1]);
+                    ptr::write_volatile(cmd_virt.as_ptr().add(32), 0xFFu8);
+                }
+                if ctrl
+                    .push_chain(&[
+                        DescBuf {
+                            phys: cmd_phys,
+                            len: 2,
+                            device_writable: false,
+                        },
+                        DescBuf {
+                            phys: PhysAddr::new(cmd_phys.as_u64() + 16),
+                            len: 2,
+                            device_writable: false,
+                        },
+                        DescBuf {
+                            phys: PhysAddr::new(cmd_phys.as_u64() + 32),
+                            len: 1,
+                            device_writable: true,
+                        },
+                    ])
+                    .is_ok()
+                {
+                    ctrl.notify();
+                    for _ in 0..1_000_000u32 {
+                        if ctrl.pop_used().is_some() {
+                            // SAFETY: Control VQ completed; `Acquire` fence ran in `pop_used`.
+                            let ack = unsafe { ptr::read_volatile(cmd_virt.as_ptr().add(32)) };
+                            mq_ok = ack == VIRTIO_NET_OK;
+                            break;
+                        }
+                        core::hint::spin_loop();
+                    }
+                }
+            }
+            if !mq_ok {
+                queues.truncate(1);
+            }
+        }
+
+        for q in &queues {
+            q.rx.rxq.notify();
+        }
+
+        Ok(queues)
+    }
+
+    /// Returns the 0-based RX/TX queue pair index owned by this handle.
+    #[inline]
+    pub const fn queue_index(&self) -> u16 {
+        self.queue_index
     }
 
     /// Returns the 6-byte Ethernet MAC address of this NIC.

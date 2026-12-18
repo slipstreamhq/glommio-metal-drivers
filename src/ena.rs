@@ -69,7 +69,9 @@ const AQ_OP_SET_FEATURE: u8 = 9;
 
 // Admin feature IDs.
 const FEAT_DEVICE_ATTRIBUTES: u8 = 1;
+const FEAT_MAX_QUEUES_NUM: u8 = 2;
 const FEAT_LLQ: u8 = 4;
+const FEAT_RSS_IND_TABLE: u8 = 12;
 const FEAT_MTU: u8 = 14;
 
 // Admin placement & completion policies.
@@ -884,8 +886,101 @@ impl EnaRx {
     }
 }
 
+/// Independent secondary per-core AWS ENA TX/RX queue pair created by
+/// [`EnaDevice::init_multi_queue`] with its own zero-copy DMA rings and
+/// dedicated PCIe MSI-X RX interrupt vector.
+#[derive(Debug)]
+pub struct EnaQueuePair {
+    mac: [u8; 6],
+    queue_index: u16,
+    msix_enabled: bool,
+    tx: EnaTx,
+    rx: EnaRx,
+}
+
+// SAFETY: `EnaQueuePair` exclusively owns its TX/RX DMA rings, buffer pools,
+// and per-queue MMIO doorbell/interrupt registers.
+unsafe impl Send for EnaQueuePair {}
+
+impl EnaQueuePair {
+    /// Returns the NIC's 6-byte Ethernet MAC address.
+    #[inline]
+    pub const fn mac_address(&self) -> [u8; 6] {
+        self.mac
+    }
+
+    /// Returns the 0-based queue pair index (`>= 1`) owned by this handle.
+    #[inline]
+    pub const fn queue_index(&self) -> u16 {
+        self.queue_index
+    }
+
+    /// Returns `true` if PCIe MSI-X interrupts are active for this queue's RX CQ.
+    #[inline]
+    pub const fn msix_enabled(&self) -> bool {
+        self.msix_enabled
+    }
+
+    /// Returns `true` if this queue's RX completion queue has an unconsumed packet.
+    #[inline]
+    pub fn has_rx_pending(&self) -> bool {
+        self.rx.has_pending()
+    }
+
+    /// Unmasks RX CQ MSI-X interrupts right before checking [`Self::has_rx_pending`] and parking.
+    #[inline]
+    pub fn arm_rx_irq(&self) {
+        if self.msix_enabled {
+            self.rx.arm_irq();
+        }
+    }
+
+    /// Masks RX CQ MSI-X interrupts during NAPI drain bursts.
+    #[inline]
+    pub fn disarm_rx_irq(&self) {
+        if self.msix_enabled {
+            self.rx.disarm_irq();
+        }
+    }
+
+    /// Total frames dropped due to TX queue exhaustion on this queue pair.
+    #[inline]
+    pub const fn tx_drops(&self) -> u64 {
+        self.tx.tx_drops()
+    }
+
+    /// Pops one received frame zero-copy along with a disjoint mutable handle to TX.
+    #[inline]
+    pub fn receive_zero_copy(&mut self) -> Option<(EnaRxBuffer<'_>, &mut EnaTx)> {
+        let rx_buf = self.rx.try_recv_zero_copy()?;
+        Some((rx_buf, &mut self.tx))
+    }
+
+    /// Returns a mutable TX handle if at least one TX DMA slot is free.
+    #[inline]
+    pub fn transmit_handle(&mut self) -> Option<&mut EnaTx> {
+        self.tx.has_free_slot().then_some(&mut self.tx)
+    }
+
+    /// Transmits a raw Ethernet frame on this queue pair.
+    #[inline]
+    pub fn send(&mut self, frame: &[u8]) -> Result<(), EnaError> {
+        self.tx.send(frame)
+    }
+
+    /// Polls for one received Ethernet frame into `out`.
+    pub fn try_recv(&mut self, out: &mut [u8]) -> Option<usize> {
+        let buf = self.rx.try_recv_zero_copy()?;
+        let data = buf.as_slice();
+        let copy_len = data.len().min(out.len());
+        out[..copy_len].copy_from_slice(&data[..copy_len]);
+        (copy_len > 0).then_some(copy_len)
+    }
+}
+
 /// Pure-Rust AWS ENA network driver (`BAR 0` + optional `BAR 2` LLQ) with
-/// zero-copy DMA RX/TX pools and optional PCIe MSI-X RX interrupts.
+/// zero-copy DMA RX/TX pools, multi-queue RSS support, and optional PCIe MSI-X
+/// RX interrupts.
 #[derive(Debug)]
 pub struct EnaDevice {
     reg_bar_virt: usize,
@@ -961,6 +1056,38 @@ impl EnaDevice {
         pages: &mut P,
         rx_msix: Option<MsixRoute>,
     ) -> Result<Self, EnaError> {
+        let routes_buf;
+        let routes: &[MsixRoute] = match rx_msix {
+            Some(r) => {
+                routes_buf = [r];
+                &routes_buf
+            }
+            None => &[],
+        };
+        // SAFETY: Caller upholds MMIO BAR and IDT contracts.
+        let (primary, _extra) =
+            unsafe { Self::init_multi_queue(access, dev, direct_map, pages, 1, routes) }?;
+        Ok(primary)
+    }
+
+    /// Initializes an AWS ENA device with up to `desired_queues` independent
+    /// TX/RX queue pairs (`primary` queue 0 + `extra` queues `1..active`),
+    /// per-queue PCIe MSI-X routing (`rx_msix_routes`), and hardware RSS
+    /// indirection table distribution across all active RX queues.
+    ///
+    /// # Safety
+    ///
+    /// `dev`'s memory BARs (`BAR 0`, `BAR 2` when present, and MSI-X table BAR)
+    /// must be mapped readable/writable as MMIO via `direct_map`, and valid IDT
+    /// handlers must be installed for every vector in `rx_msix_routes`.
+    pub unsafe fn init_multi_queue<A: PciConfigAccess, P: PageProvider>(
+        access: &A,
+        dev: &PciDeviceInfo,
+        direct_map: DirectMapOffset,
+        pages: &mut P,
+        desired_queues: u16,
+        rx_msix_routes: &[MsixRoute],
+    ) -> Result<(Self, Vec<EnaQueuePair>), EnaError> {
         if !Self::matches(dev) {
             return Err(EnaError::NotEnaDevice);
         }
@@ -1128,21 +1255,46 @@ impl EnaDevice {
             None
         };
 
-        // 5b. Optionally configure PCIe MSI-X for RX CQ notifications.
+        // 5b. Discover hardware queue limit (`FEAT_MAX_QUEUES_NUM`) and clamp `active_queues`.
+        let hw_max_queues = if (ena.attrs.supported_features & (1 << FEAT_MAX_QUEUES_NUM)) != 0
+            && let Ok(q_resp) = ena.get_feature(FEAT_MAX_QUEUES_NUM, 0)
+        {
+            let max_sq = q_resp.data[0];
+            let max_cq = q_resp.data[2];
+            ((max_sq.min(max_cq)) / 2).clamp(1, 64) as u16
+        } else {
+            1
+        };
+        let active_queues = desired_queues.max(1).min(hw_max_queues);
+
+        // 5c. Optionally configure PCIe MSI-X for all active RX CQs.
         // On AWS Nitro ENA, entry 0 is reserved for management/AENQ when >= 2 vectors exist.
-        let mut rx_msix_entry = None;
-        if let Some(route) = rx_msix
+        let mut rx_msix_entries: Vec<Option<u32>> = vec![None; usize::from(active_queues)];
+        if !rx_msix_routes.is_empty()
             && let Some(cap) = find_msix_cap(access, dev.addr)
         {
-            let entry_idx = if cap.table_size >= 2 { 1u16 } else { 0u16 };
-            // SAFETY: Caller guarantees mapped MSI-X BAR and installed IDT stub.
-            if unsafe { configure_msix(access, dev, direct_map, &[(entry_idx, route)]) }.is_ok() {
-                rx_msix_entry = Some(u32::from(entry_idx));
-                ena.msix_enabled = true;
+            let base_entry = if cap.table_size >= 2 { 1u16 } else { 0u16 };
+            let max_entries = usize::from(cap.table_size.saturating_sub(base_entry));
+            let count = rx_msix_routes
+                .len()
+                .min(usize::from(active_queues))
+                .min(max_entries);
+            if count > 0 {
+                let mut pairs: Vec<(u16, MsixRoute)> = Vec::with_capacity(count);
+                for (i, &route) in rx_msix_routes.iter().take(count).enumerate() {
+                    pairs.push((base_entry + i as u16, route));
+                }
+                // SAFETY: Caller guarantees mapped MSI-X BAR and installed IDT stubs.
+                if unsafe { configure_msix(access, dev, direct_map, &pairs) }.is_ok() {
+                    for (i, slot) in rx_msix_entries.iter_mut().take(count).enumerate() {
+                        *slot = Some(u32::from(base_entry + i as u16));
+                    }
+                    ena.msix_enabled = true;
+                }
             }
         }
 
-        // 6. Create TX CQ (entry size = 2 dwords = 8B, poll mode) + TX SQ.
+        // 6. Create Queue 0 TX CQ + TX SQ and RX CQ + RX SQ.
         let (tx_cq_idx, _) = ena.create_io_cq(tx_cq_phys, 2, IO_QUEUE_DEPTH, None)?;
         let (tx_policy, tx_sq_ba) = if use_llq.is_some() {
             (PLACEMENT_DEV_LLQ, PhysAddr::new(0))
@@ -1159,30 +1311,201 @@ impl EnaDevice {
             None => EnaTxPlacement::HostMemory,
         };
 
-        // 7. Create RX CQ (entry size = 4 dwords = 16B, optional MSI-X) + RX SQ (always host memory).
-        let (rx_cq_idx, rx_intr_unmask_off) =
-            ena.create_io_cq(rx_cq_phys, 4, IO_QUEUE_DEPTH, rx_msix_entry)?;
-        if rx_msix_entry.is_some() && rx_intr_unmask_off != 0 {
-            ena.rx.rx_intr_unmask_reg = ena.reg_bar_virt + rx_intr_unmask_off as usize;
+        let q0_msix = rx_msix_entries[0];
+        let (rx0_cq_idx, rx0_intr_unmask_off) =
+            ena.create_io_cq(rx_cq_phys, 4, IO_QUEUE_DEPTH, q0_msix)?;
+        if q0_msix.is_some() && rx0_intr_unmask_off != 0 {
+            ena.rx.rx_intr_unmask_reg = ena.reg_bar_virt + rx0_intr_unmask_off as usize;
         } else {
             ena.msix_enabled = false;
         }
-        let (rx_db_off, _) = ena.create_io_sq(
+        let (rx0_db_off, _) = ena.create_io_sq(
+            SQ_DIR_RX,
+            PLACEMENT_HOST,
+            rx0_cq_idx,
+            IO_QUEUE_DEPTH,
+            rx_sq_phys,
+        )?;
+        ena.rx.rx_sq_db = ena.reg_bar_virt + rx0_db_off as usize;
+
+        for slot in 0..IO_QUEUE_DEPTH {
+            ena.rx.post_rx_slot(slot);
+        }
+        ena.rx.ring_rx_doorbell();
+
+        // 7. Create secondary per-core queue pairs `1..active_queues` and configure hardware RSS.
+        let mut rx_cq_ids = Vec::with_capacity(usize::from(active_queues));
+        rx_cq_ids.push(rx0_cq_idx);
+        let mut extra_queues = Vec::with_capacity(usize::from(active_queues.saturating_sub(1)));
+
+        for q_idx in 1..active_queues {
+            let Ok(qp) = ena.alloc_secondary_queue_pair(
+                q_idx,
+                use_llq,
+                rx_msix_entries[usize::from(q_idx)],
+                pages,
+                &mut rx_cq_ids,
+            ) else {
+                break;
+            };
+            extra_queues.push(qp);
+        }
+
+        if rx_cq_ids.len() > 1 && (ena.attrs.supported_features & (1 << FEAT_RSS_IND_TABLE)) != 0 {
+            let _ = ena.try_configure_rss_ind_table(&rx_cq_ids, pages);
+        }
+
+        Ok((ena, extra_queues))
+    }
+
+    fn alloc_secondary_queue_pair<P: PageProvider>(
+        &mut self,
+        queue_index: u16,
+        use_llq: Option<usize>,
+        rx_msix_entry: Option<u32>,
+        pages: &mut P,
+        rx_cq_ids: &mut Vec<u16>,
+    ) -> Result<EnaQueuePair, EnaError> {
+        let (tx_sq_raw, tx_sq_phys) = pages.alloc_pages(1).ok_or(EnaError::OutOfMemory)?;
+        let (tx_cq_raw, tx_cq_phys) = pages.alloc_pages(1).ok_or(EnaError::OutOfMemory)?;
+        let (rx_sq_raw, rx_sq_phys) = pages.alloc_pages(1).ok_or(EnaError::OutOfMemory)?;
+        let (rx_cq_raw, rx_cq_phys) = pages.alloc_pages(1).ok_or(EnaError::OutOfMemory)?;
+        let pool_pages =
+            (usize::from(IO_QUEUE_DEPTH) * SLOT_STRIDE).div_ceil(PAGE_SIZE_4K as usize);
+        let (tx_pool_virt, tx_pool_phys) =
+            pages.alloc_pages(pool_pages).ok_or(EnaError::OutOfMemory)?;
+        let (rx_pool_virt, rx_pool_phys) =
+            pages.alloc_pages(pool_pages).ok_or(EnaError::OutOfMemory)?;
+
+        // SAFETY: Freshly allocated exclusive DMA pages.
+        unsafe {
+            for p in [tx_sq_raw, tx_cq_raw, rx_sq_raw, rx_cq_raw] {
+                ptr::write_bytes(p.as_ptr(), 0, PAGE_SIZE_4K as usize);
+            }
+            ptr::write_bytes(
+                tx_pool_virt.as_ptr(),
+                0,
+                pool_pages * (PAGE_SIZE_4K as usize),
+            );
+            ptr::write_bytes(
+                rx_pool_virt.as_ptr(),
+                0,
+                pool_pages * (PAGE_SIZE_4K as usize),
+            );
+        }
+
+        let (tx_cq_idx, _) = self.create_io_cq(tx_cq_phys, 2, IO_QUEUE_DEPTH, None)?;
+        let (tx_policy, tx_sq_ba) = if use_llq.is_some() {
+            (PLACEMENT_DEV_LLQ, PhysAddr::new(0))
+        } else {
+            (PLACEMENT_HOST, tx_sq_phys)
+        };
+        let (tx_db_off, tx_llq_off) =
+            self.create_io_sq(SQ_DIR_TX, tx_policy, tx_cq_idx, IO_QUEUE_DEPTH, tx_sq_ba)?;
+        let tx_placement = match use_llq {
+            Some(mem_virt) => EnaTxPlacement::LowLatencyQueue {
+                llq_ring_virt: mem_virt + tx_llq_off as usize,
+            },
+            None => EnaTxPlacement::HostMemory,
+        };
+
+        let (rx_cq_idx, rx_intr_unmask_off) =
+            self.create_io_cq(rx_cq_phys, 4, IO_QUEUE_DEPTH, rx_msix_entry)?;
+        let (rx_db_off, _) = self.create_io_sq(
             SQ_DIR_RX,
             PLACEMENT_HOST,
             rx_cq_idx,
             IO_QUEUE_DEPTH,
             rx_sq_phys,
         )?;
-        ena.rx.rx_sq_db = ena.reg_bar_virt + rx_db_off as usize;
 
-        // 8. Pre-post all RX buffers and ring RX SQ doorbell.
-        for slot in 0..IO_QUEUE_DEPTH {
-            ena.rx.post_rx_slot(slot);
+        let mut tx_free_slots = Vec::with_capacity(usize::from(IO_QUEUE_DEPTH));
+        for slot in (0..IO_QUEUE_DEPTH).rev() {
+            tx_free_slots.push(slot);
         }
-        ena.rx.ring_rx_doorbell();
 
-        Ok(ena)
+        let msix_enabled = rx_msix_entry.is_some() && rx_intr_unmask_off != 0;
+        let mut rx = EnaRx {
+            rx_sq_virt: rx_sq_raw.cast::<EnaEthIoRxDesc>(),
+            rx_cq_virt: rx_cq_raw.cast::<EnaEthIoRxCdescBase>(),
+            rx_sq_db: self.reg_bar_virt + rx_db_off as usize,
+            rx_intr_unmask_reg: if msix_enabled {
+                self.reg_bar_virt + rx_intr_unmask_off as usize
+            } else {
+                0
+            },
+            rx_sq_tail: 0,
+            rx_sq_phase: true,
+            rx_cq_head: 0,
+            rx_cq_phase: true,
+            rx_pool_virt,
+            rx_pool_phys,
+            reassembly_buf: Box::new([0u8; ENA_MAX_FRAME_LEN]),
+        };
+        for slot in 0..IO_QUEUE_DEPTH {
+            rx.post_rx_slot(slot);
+        }
+        rx.ring_rx_doorbell();
+
+        rx_cq_ids.push(rx_cq_idx);
+        Ok(EnaQueuePair {
+            mac: self.attrs.mac_addr,
+            queue_index,
+            msix_enabled,
+            tx: EnaTx {
+                tx_placement,
+                tx_sq_virt: tx_sq_raw.cast::<EnaEthIoTxDesc>(),
+                tx_cq_virt: tx_cq_raw.cast::<EnaEthIoTxCdesc>(),
+                tx_sq_db: self.reg_bar_virt + tx_db_off as usize,
+                tx_sq_tail: 0,
+                tx_sq_phase: true,
+                tx_cq_head: 0,
+                tx_cq_phase: true,
+                tx_pool_virt,
+                tx_pool_phys,
+                tx_free_slots,
+                drop_scratch: Box::new([0u8; ENA_MAX_FRAME_LEN]),
+                tx_drops: 0,
+            },
+            rx,
+        })
+    }
+
+    fn try_configure_rss_ind_table<P: PageProvider>(
+        &mut self,
+        rx_cq_ids: &[u16],
+        pages: &mut P,
+    ) -> Result<(), EnaError> {
+        let info = self.get_feature(FEAT_RSS_IND_TABLE, 0)?;
+        // `ena_admin_feature_rss_ind_table`: word 0 = `min_size: u16` (lo) | `size: u16` (hi).
+        let min_log2 = (info.data[0] & 0xFFFF).clamp(1, 10) as u8;
+        let max_log2 = ((info.data[0] >> 16) & 0xFFFF).clamp(u32::from(min_log2), 10) as u8;
+        let entries = 1usize << max_log2; // <= 1024 entries = <= 4096 bytes
+        let (tbl_virt, tbl_phys) = pages.alloc_pages(1).ok_or(EnaError::OutOfMemory)?;
+        // SAFETY: Freshly allocated 4 KiB DMA page holds `entries <= 1024` 4-byte entries.
+        unsafe {
+            ptr::write_bytes(tbl_virt.as_ptr(), 0, PAGE_SIZE_4K as usize);
+            let slots = tbl_virt.as_ptr().cast::<u32>();
+            for i in 0..entries {
+                let cq_id = rx_cq_ids[i % rx_cq_ids.len()];
+                ptr::write_volatile(slots.add(i), u32::from(cq_id));
+            }
+        }
+        fence(Ordering::Release);
+
+        let ba = EnaCommonMemAddr::from_phys(tbl_phys);
+        let mut cmd = EnaAdminAqEntry::default();
+        cmd.common.opcode = AQ_OP_SET_FEATURE;
+        cmd.data[0] = ba.mem_addr_low;
+        cmd.data[1] = u32::from(ba.mem_addr_high);
+        cmd.data[2] = (entries * 4) as u32;
+        cmd.data[3] = u32::from(FEAT_RSS_IND_TABLE) << 8;
+        // `u.ind_table.size` occupies bits 16..32 of `data[4]`; `inline_index = 0xFFFF_FFFF`
+        // requests a full indirection-table load from `control_buffer`.
+        cmd.data[4] = u32::from(max_log2) << 16;
+        cmd.data[5] = 0xFFFF_FFFF;
+        self.exec_admin_cmd(cmd)?;
+        Ok(())
     }
 
     #[inline]

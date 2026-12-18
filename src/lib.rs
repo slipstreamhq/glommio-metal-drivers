@@ -25,6 +25,7 @@ pub mod probe;
 mod tests;
 #[cfg(feature = "tls")]
 pub mod tls;
+pub mod topology;
 pub mod virtio;
 
 #[cfg(feature = "smoltcp")]
@@ -46,7 +47,7 @@ pub use crate::{
     ena::{
         AMAZON_PCI_VENDOR_ID, ENA_MAX_FRAME_LEN, ENA_PCI_DEVICE_ID_LLQ_PF,
         ENA_PCI_DEVICE_ID_LLQ_VF, ENA_PCI_DEVICE_ID_PF, ENA_PCI_DEVICE_ID_VF, EnaDevice,
-        EnaDeviceAttributes, EnaError, EnaRx, EnaRxBuffer, EnaTx, EnaTxPlacement,
+        EnaDeviceAttributes, EnaError, EnaQueuePair, EnaRx, EnaRxBuffer, EnaTx, EnaTxPlacement,
     },
     nvme::{
         NVME_QUEUE_DEPTH, NvmeCompletion, NvmeController, NvmeCqe, NvmeError, NvmeIoQueue,
@@ -60,6 +61,10 @@ pub use crate::{
     probe::{
         DEFAULT_MAX_SCRATCH_BLOCK_BYTES, DEFAULT_NVME_DMA_PAGES, MetalBlockDevice, MetalBlockError,
         MetalDevices, ProbeConfig, collect_pci_mmio_ranges,
+    },
+    topology::{
+        DEFAULT_DEDICATED_IO_CORE_THRESHOLD, HardwareIoCaps, IoTopologyPlan, IoTopologyPolicy,
+        MAX_IO_TOPOLOGY_QUEUES, ResolvedIoMode, resolve_io_topology,
     },
     virtio::{
         VIRTIO_F_VERSION_1, VIRTIO_MSI_NO_VECTOR, VirtioError, VirtioPciTransport,

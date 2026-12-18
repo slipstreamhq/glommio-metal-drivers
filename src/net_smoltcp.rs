@@ -13,7 +13,7 @@ use smoltcp::{
 };
 
 use crate::{
-    ena::{EnaDevice, EnaRxBuffer, EnaTx},
+    ena::{EnaDevice, EnaQueuePair, EnaRxBuffer, EnaTx},
     virtio::net::{VirtioNet, VirtioNetTx, VirtioRxBuffer},
 };
 
@@ -267,14 +267,17 @@ impl Device for EnaSmoltcp {
 }
 
 /// Runtime-selected bare-metal [`smoltcp::phy::Device`] supporting both VirtIO
-/// (`QEMU` / `Firecracker` / `GCE`) and AWS Nitro `ENA` in one binary.
+/// (`QEMU` / `Firecracker` / `GCE`) and AWS Nitro `ENA` (single-queue or
+/// per-core multi-queue RSS) in one binary.
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum MetalNetSmoltcp {
-    /// VirtIO 1.x network device.
+    /// VirtIO 1.x network device (queue 0 or secondary per-core MQ pair).
     Virtio(VirtioNet),
-    /// Amazon EC2 Nitro ENA network device.
+    /// Amazon EC2 Nitro ENA primary network device (queue 0).
     Ena(EnaDevice),
+    /// Amazon EC2 Nitro ENA secondary per-core RSS queue pair (`queue >= 1`).
+    EnaQueue(EnaQueuePair),
 }
 
 impl MetalNetSmoltcp {
@@ -284,6 +287,17 @@ impl MetalNetSmoltcp {
         match self {
             Self::Virtio(n) => n.mac_address(),
             Self::Ena(n) => n.mac_address(),
+            Self::EnaQueue(n) => n.mac_address(),
+        }
+    }
+
+    /// Returns the 0-based hardware RX/TX queue pair index owned by this NIC handle.
+    #[inline]
+    pub const fn queue_index(&self) -> u16 {
+        match self {
+            Self::Virtio(n) => n.queue_index(),
+            Self::Ena(_) => 0,
+            Self::EnaQueue(n) => n.queue_index(),
         }
     }
 
@@ -292,7 +306,7 @@ impl MetalNetSmoltcp {
     pub const fn driver_name(&self) -> &'static str {
         match self {
             Self::Virtio(_) => "virtio-net",
-            Self::Ena(_) => "aws-ena",
+            Self::Ena(_) | Self::EnaQueue(_) => "aws-ena",
         }
     }
 
@@ -302,6 +316,7 @@ impl MetalNetSmoltcp {
         match self {
             Self::Virtio(n) => n.msix_enabled(),
             Self::Ena(n) => n.msix_enabled(),
+            Self::EnaQueue(n) => n.msix_enabled(),
         }
     }
 
@@ -311,6 +326,7 @@ impl MetalNetSmoltcp {
         match self {
             Self::Virtio(n) => n.has_rx_pending(),
             Self::Ena(n) => n.has_rx_pending(),
+            Self::EnaQueue(n) => n.has_rx_pending(),
         }
     }
 
@@ -320,6 +336,7 @@ impl MetalNetSmoltcp {
         match self {
             Self::Virtio(n) => n.arm_rx_irq(),
             Self::Ena(n) => n.arm_rx_irq(),
+            Self::EnaQueue(n) => n.arm_rx_irq(),
         }
     }
 
@@ -329,6 +346,7 @@ impl MetalNetSmoltcp {
         match self {
             Self::Virtio(n) => n.disarm_rx_irq(),
             Self::Ena(n) => n.disarm_rx_irq(),
+            Self::EnaQueue(n) => n.disarm_rx_irq(),
         }
     }
 
@@ -338,6 +356,7 @@ impl MetalNetSmoltcp {
         match self {
             Self::Virtio(n) => n.tx_drops(),
             Self::Ena(n) => n.tx_drops(),
+            Self::EnaQueue(n) => n.tx_drops(),
         }
     }
 }
@@ -404,6 +423,10 @@ impl Device for MetalNetSmoltcp {
                 let (buf, tx) = n.receive_zero_copy()?;
                 Some((MetalRxToken::Ena(buf), MetalTxToken::Ena(tx)))
             }
+            Self::EnaQueue(n) => {
+                let (buf, tx) = n.receive_zero_copy()?;
+                Some((MetalRxToken::Ena(buf), MetalTxToken::Ena(tx)))
+            }
         }
     }
 
@@ -411,6 +434,7 @@ impl Device for MetalNetSmoltcp {
         match self {
             Self::Virtio(n) => n.transmit_handle().map(MetalTxToken::Virtio),
             Self::Ena(n) => n.transmit_handle().map(MetalTxToken::Ena),
+            Self::EnaQueue(n) => n.transmit_handle().map(MetalTxToken::Ena),
         }
     }
 

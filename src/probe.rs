@@ -31,12 +31,16 @@ use glommio_metal_hal::{
 };
 
 #[cfg(feature = "smoltcp")]
-use crate::{ena::EnaDevice, net_smoltcp::MetalNetSmoltcp, virtio::net::VirtioNet};
+use crate::net_smoltcp::MetalNetSmoltcp;
 use crate::{
-    ena::EnaTxPlacement,
+    ena::{EnaDevice, EnaTxPlacement},
     nvme::{NvmeController, NvmeError, NvmeIoQueue, NvmeNamespaceInfo},
-    pci::{MsixRoute, PciBar, PciConfigAccess, PciDeviceInfo},
-    virtio::{VirtioError, blk::VirtioBlk, rng::VirtioRng},
+    pci::{MsixRoute, PciBar, PciConfigAccess, PciDeviceInfo, find_msix_cap},
+    topology::{
+        DEFAULT_DEDICATED_IO_CORE_THRESHOLD, HardwareIoCaps, IoTopologyPlan, IoTopologyPolicy,
+        MAX_IO_TOPOLOGY_QUEUES, resolve_io_topology,
+    },
+    virtio::{VirtioError, blk::VirtioBlk, net::VirtioNet, rng::VirtioRng},
 };
 
 /// Default upper capacity cap (`32 MiB`) for automatic scratch/WAL block
@@ -321,10 +325,12 @@ impl MetalBlockDevice {
     }
 }
 
-/// Configuration for [`MetalDevices::probe`].
+/// Configuration for [`MetalDevices::probe`] and [`MetalDevices::probe_with_policy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProbeConfig {
-    /// Optional PCIe MSI-X route wired to the discovered NIC's RX queue.
+    /// Optional PCIe MSI-X route wired to the discovered NIC's RX queue (used by
+    /// legacy [`MetalDevices::probe`]; superseded by `IoTopologyPolicy` in
+    /// [`MetalDevices::probe_with_policy`]).
     pub net_msix: Option<MsixRoute>,
     /// Desired per-core NVMe I/O queue count (clamped to `>= 1`).
     pub nvme_queues: u16,
@@ -338,6 +344,10 @@ pub struct ProbeConfig {
     pub nvme_dma_pages: usize,
     /// Initial entropy seed mixed with VirtIO-RNG and NIC MAC (for example `boot_tsc`).
     pub initial_seed: u64,
+    /// Core-count threshold at which [`IoTopologyPolicy::Auto`] switches a
+    /// single-queue NIC to [`crate::topology::ResolvedIoMode::SingleQueueDedicatedIo`].
+    /// Defaults to [`DEFAULT_DEDICATED_IO_CORE_THRESHOLD`] (`8`).
+    pub dedicated_io_core_threshold: usize,
 }
 
 impl Default for ProbeConfig {
@@ -349,6 +359,7 @@ impl Default for ProbeConfig {
             max_block_bytes: Some(DEFAULT_MAX_SCRATCH_BLOCK_BYTES),
             nvme_dma_pages: DEFAULT_NVME_DMA_PAGES,
             initial_seed: 0x474C_4F4D_4D49_4F31,
+            dedicated_io_core_threshold: DEFAULT_DEDICATED_IO_CORE_THRESHOLD,
         }
     }
 }
@@ -382,6 +393,14 @@ impl ProbeConfig {
         self
     }
 
+    /// Overrides the core-count threshold at which [`IoTopologyPolicy::Auto`]
+    /// dedicates Core 0 exclusively to single-queue I/O (default `8`).
+    #[inline]
+    pub const fn with_dedicated_io_core_threshold(mut self, threshold: usize) -> Self {
+        self.dedicated_io_core_threshold = if threshold < 2 { 2 } else { threshold };
+        self
+    }
+
     #[inline]
     fn accepts_block_capacity(&self, bytes: u64) -> bool {
         bytes >= self.min_block_bytes && self.max_block_bytes.is_none_or(|max| bytes <= max)
@@ -389,12 +408,18 @@ impl ProbeConfig {
 }
 
 /// Discovered and initialized bare-metal PCIe devices returned by
-/// [`MetalDevices::probe`].
+/// [`MetalDevices::probe`] and [`MetalDevices::probe_with_policy`].
 #[derive(Debug)]
 pub struct MetalDevices {
-    /// Auto-selected NIC (AWS ENA preferred over VirtIO-Net).
+    /// Auto-selected primary NIC (Queue 0; AWS ENA preferred over VirtIO-Net).
     #[cfg(feature = "smoltcp")]
     pub nic: Option<MetalNetSmoltcp>,
+    /// Additional per-core NIC RX/TX queue pairs (`1..net_queue_count`) initialized
+    /// when multi-queue RSS (`MultiQueuePerCore` or `PollMode`) is active.
+    #[cfg(feature = "smoltcp")]
+    pub extra_nics: Vec<MetalNetSmoltcp>,
+    /// Active resolved I/O topology, MSI-X affinity plan, and compute-core layout.
+    pub topology: IoTopologyPlan,
     /// Auto-selected scratch/WAL block volume (PCIe NVMe preferred over VirtIO-Blk).
     pub block: Option<MetalBlockDevice>,
     /// Additional lock-free NVMe I/O queues created beyond the primary queue in `block`.
@@ -417,6 +442,9 @@ impl MetalDevices {
     /// 3. Storage: PCIe [`NvmeController`] first, falling back to [`VirtioBlk`],
     ///    claiming only volumes matching `cfg.min_block_bytes..=cfg.max_block_bytes`.
     ///
+    /// For automated multi-queue RSS vs Core 0 IRQ isolation, prefer
+    /// [`Self::probe_with_policy`].
+    ///
     /// # Safety
     ///
     /// Every enumerated PCIe device's memory BARs must be mapped readable and
@@ -432,67 +460,283 @@ impl MetalDevices {
         cfg: ProbeConfig,
     ) -> Self {
         let mut rng_entropy = cfg.initial_seed ^ 0x474C_4F4D_4D49_4F31;
-        let mut rng_hardware_seeded = false;
+        // SAFETY: Caller guarantees mapped MMIO BARs.
+        let rng_hardware_seeded =
+            unsafe { Self::probe_rng(access, devices, direct_map, pages, &mut rng_entropy) };
         let mut ena_tx_placement = None;
 
-        // Pass 1: Hardware RNG entropy (if present).
+        // Pass 2: Single-queue network interface (prefer AWS ENA over VirtIO-Net).
+        #[cfg(feature = "smoltcp")]
+        let nic: Option<MetalNetSmoltcp> = {
+            let routes_buf;
+            let routes: &[MsixRoute] = match cfg.net_msix {
+                Some(r) => {
+                    routes_buf = [r];
+                    &routes_buf
+                }
+                None => &[],
+            };
+            // SAFETY: Caller guarantees mapped MMIO BARs and valid MSI-X vector.
+            let (primary, _extra) = unsafe {
+                Self::probe_nic_queues(
+                    access,
+                    devices,
+                    direct_map,
+                    pages,
+                    1,
+                    routes,
+                    &mut rng_entropy,
+                    &mut ena_tx_placement,
+                )
+            };
+            primary
+        };
+        #[cfg(not(feature = "smoltcp"))]
+        let _ = (&mut ena_tx_placement, &cfg.net_msix);
+
+        // Pass 3: Block storage (prefer PCIe NVMe over VirtIO-Blk, respecting capacity filter).
+        // SAFETY: Caller guarantees mapped MMIO BARs.
+        let (block, extra_nvme_queues) =
+            unsafe { Self::probe_block(access, devices, direct_map, pages, cfg, cfg.nvme_queues) };
+
+        Self {
+            #[cfg(feature = "smoltcp")]
+            nic,
+            #[cfg(feature = "smoltcp")]
+            extra_nics: Vec::new(),
+            topology: IoTopologyPlan::legacy_single_queue(cfg.net_msix, cfg.nvme_queues),
+            block,
+            extra_nvme_queues,
+            rng_entropy,
+            rng_hardware_seeded,
+            ena_tx_placement,
+        }
+    }
+
+    /// Policy-driven PCIe auto-discovery combining hardware capability probing
+    /// ([`HardwareIoCaps`]), automated topology resolution ([`resolve_io_topology`]),
+    /// multi-queue RSS / single-queue IRQ-isolated NIC initialization, VirtIO-RNG
+    /// entropy mixing, and per-core NVMe / VirtIO-Blk discovery.
+    ///
+    /// Pass `apic_ids` from `MetalKernel::apic_ids()` and `slot_to_vector` from
+    /// `glommio_metal_runtime::device_irq_vector` to automatically select:
+    ///
+    /// - `mq-per-core` on multi-core machines with a multi-queue RSS NIC (AWS
+    ///   Nitro ENA or VirtIO-Net `mq=on`) and `>= 2` usable MSI-X vectors;
+    /// - `sq-dedicated-io` on `>= cfg.dedicated_io_core_threshold` (default `8`)
+    ///   cores with a single-queue NIC, isolating NIC IRQs to Core 0 and keeping
+    ///   Cores `1..N-1` 100% IRQ-free;
+    /// - `sq-shared-bsp` on smaller (`1..7` core) single-queue machines.
+    ///
+    /// # Safety
+    ///
+    /// Every enumerated PCIe device's memory BARs must be mapped readable and
+    /// writable as uncacheable MMIO via `direct_map`, and valid IDT stubs must
+    /// be installed for every CPU vector returned by `slot_to_vector`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn probe_with_policy<A: PciConfigAccess, P: PageProvider>(
+        access: &A,
+        devices: &[PciDeviceInfo],
+        direct_map: DirectMapOffset,
+        pages: &mut P,
+        cfg: ProbeConfig,
+        policy: IoTopologyPolicy,
+        apic_ids: &[u32],
+        slot_to_vector: impl Fn(u8) -> Option<u8>,
+    ) -> Self {
+        let mut caps = HardwareIoCaps::new(if apic_ids.is_empty() {
+            alloc::vec![0]
+        } else {
+            apic_ids.to_vec()
+        });
+        caps.dedicated_io_core_threshold = cfg.dedicated_io_core_threshold;
+        caps.nvme_present = devices.iter().any(NvmeController::matches);
+
+        if let Some(ena_dev) = devices.iter().find(|d| EnaDevice::matches(d)) {
+            caps.nic_is_ena = true;
+            caps.nic_msix_vectors = find_msix_cap(access, ena_dev.addr).map_or(0, |c| c.table_size);
+            let usable = caps.usable_nic_msix_vectors();
+            // ENA's exact queue ceiling is queried via Admin `FEAT_MAX_QUEUES_NUM`
+            // during init; advertise the MSI-X / core upper bound here and reconcile
+            // with hardware after `EnaDevice::init_multi_queue`.
+            caps.nic_max_queues = if usable >= 2 {
+                usable
+            } else {
+                caps.online_cores().clamp(1, MAX_IO_TOPOLOGY_QUEUES) as u16
+            };
+        } else if let Some(vnet_dev) = devices.iter().find(|d| VirtioNet::matches(d)) {
+            caps.nic_is_ena = false;
+            caps.nic_msix_vectors =
+                find_msix_cap(access, vnet_dev.addr).map_or(0, |c| c.table_size);
+            // SAFETY: Caller guarantees mapped MMIO BARs.
+            caps.nic_max_queues =
+                unsafe { VirtioNet::probe_max_queues(access, vnet_dev, direct_map) };
+        }
+
+        #[cfg_attr(not(feature = "smoltcp"), allow(unused_mut))]
+        let mut plan = resolve_io_topology(policy, &caps, &slot_to_vector);
+
+        let mut rng_entropy = cfg.initial_seed ^ 0x474C_4F4D_4D49_4F31;
+        // SAFETY: Caller guarantees mapped MMIO BARs.
+        let rng_hardware_seeded =
+            unsafe { Self::probe_rng(access, devices, direct_map, pages, &mut rng_entropy) };
+        let mut ena_tx_placement = None;
+
+        #[cfg(feature = "smoltcp")]
+        let (nic, extra_nics) = {
+            // SAFETY: Caller guarantees mapped MMIO BARs and valid IDT stubs for `slot_to_vector`.
+            let (primary, extra) = unsafe {
+                Self::probe_nic_queues(
+                    access,
+                    devices,
+                    direct_map,
+                    pages,
+                    plan.net_queue_count,
+                    &plan.net_msix_routes,
+                    &mut rng_entropy,
+                    &mut ena_tx_placement,
+                )
+            };
+            if let Some(ref primary_nic) = primary {
+                let actual_queues = (1 + extra.len()) as u16;
+                if actual_queues < plan.net_queue_count {
+                    caps.nic_max_queues = actual_queues;
+                    plan = resolve_io_topology(policy, &caps, &slot_to_vector);
+                }
+                if !primary_nic.msix_enabled() {
+                    plan.net_msix_routes.clear();
+                }
+            }
+            (primary, extra)
+        };
+        #[cfg(not(feature = "smoltcp"))]
+        let _ = &mut ena_tx_placement;
+
+        // SAFETY: Caller guarantees mapped MMIO BARs.
+        let (block, extra_nvme_queues) = unsafe {
+            Self::probe_block(
+                access,
+                devices,
+                direct_map,
+                pages,
+                cfg,
+                plan.nvme_queue_count,
+            )
+        };
+
+        Self {
+            #[cfg(feature = "smoltcp")]
+            nic,
+            #[cfg(feature = "smoltcp")]
+            extra_nics,
+            topology: plan,
+            block,
+            extra_nvme_queues,
+            rng_entropy,
+            rng_hardware_seeded,
+            ena_tx_placement,
+        }
+    }
+
+    unsafe fn probe_rng<A: PciConfigAccess, P: PageProvider>(
+        access: &A,
+        devices: &[PciDeviceInfo],
+        direct_map: DirectMapOffset,
+        pages: &mut P,
+        rng_entropy: &mut u64,
+    ) -> bool {
+        let mut seeded = false;
         for dev in devices {
             if VirtioRng::matches(dev) {
                 // SAFETY: Caller guarantees mapped MMIO BARs.
                 if let Ok(mut rng) = unsafe { VirtioRng::init(access, dev, direct_map, pages) } {
                     let mut bytes = [0u8; 8];
                     if rng.fill_bytes(&mut bytes).is_ok() {
-                        rng_entropy ^= u64::from_le_bytes(bytes);
-                        rng_hardware_seeded = true;
+                        *rng_entropy ^= u64::from_le_bytes(bytes);
+                        seeded = true;
                     }
                 }
             }
         }
+        seeded
+    }
 
-        // Pass 2: Network interface (prefer AWS ENA over VirtIO-Net).
-        #[cfg(feature = "smoltcp")]
-        let mut nic: Option<MetalNetSmoltcp> = None;
-        #[cfg(feature = "smoltcp")]
-        {
-            for dev in devices {
-                if EnaDevice::matches(dev) && nic.is_none() {
-                    // SAFETY: Caller guarantees mapped MMIO BARs and valid MSI-X vector.
-                    if let Ok(ena) = unsafe {
-                        EnaDevice::init_with_msix(access, dev, direct_map, pages, cfg.net_msix)
-                    } {
-                        ena_tx_placement = Some(ena.tx_placement());
-                        let mac = ena.mac_address();
-                        rng_entropy ^= u64::from_le_bytes([
-                            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0x5A, 0xA5,
-                        ]);
-                        nic = Some(MetalNetSmoltcp::Ena(ena));
-                    }
-                }
-            }
-            if nic.is_none() {
-                for dev in devices {
-                    if VirtioNet::matches(dev) && nic.is_none() {
-                        // SAFETY: Caller guarantees mapped MMIO BARs and valid MSI-X vector.
-                        if let Ok(vnet) = unsafe {
-                            VirtioNet::init_with_msix(access, dev, direct_map, pages, cfg.net_msix)
-                        } {
-                            let mac = vnet.mac_address();
-                            rng_entropy ^= u64::from_le_bytes([
-                                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0x5A, 0xA5,
-                            ]);
-                            nic = Some(MetalNetSmoltcp::Virtio(vnet));
-                        }
-                    }
+    #[cfg(feature = "smoltcp")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn probe_nic_queues<A: PciConfigAccess, P: PageProvider>(
+        access: &A,
+        devices: &[PciDeviceInfo],
+        direct_map: DirectMapOffset,
+        pages: &mut P,
+        desired_queues: u16,
+        msix_routes: &[MsixRoute],
+        rng_entropy: &mut u64,
+        ena_tx_placement: &mut Option<EnaTxPlacement>,
+    ) -> (Option<MetalNetSmoltcp>, Vec<MetalNetSmoltcp>) {
+        for dev in devices {
+            if EnaDevice::matches(dev) {
+                // SAFETY: Caller guarantees mapped MMIO BARs and valid MSI-X vectors.
+                if let Ok((ena, extra_pairs)) = unsafe {
+                    EnaDevice::init_multi_queue(
+                        access,
+                        dev,
+                        direct_map,
+                        pages,
+                        desired_queues,
+                        msix_routes,
+                    )
+                } {
+                    *ena_tx_placement = Some(ena.tx_placement());
+                    let mac = ena.mac_address();
+                    *rng_entropy ^= u64::from_le_bytes([
+                        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0x5A, 0xA5,
+                    ]);
+                    let extra = extra_pairs
+                        .into_iter()
+                        .map(MetalNetSmoltcp::EnaQueue)
+                        .collect();
+                    return (Some(MetalNetSmoltcp::Ena(ena)), extra);
                 }
             }
         }
-        #[cfg(not(feature = "smoltcp"))]
-        let _ = (&mut ena_tx_placement, &cfg.net_msix);
+        for dev in devices {
+            if VirtioNet::matches(dev) {
+                // SAFETY: Caller guarantees mapped MMIO BARs and valid MSI-X vectors.
+                if let Ok(mut queues) = unsafe {
+                    VirtioNet::init_multi_queue(
+                        access,
+                        dev,
+                        direct_map,
+                        pages,
+                        desired_queues,
+                        msix_routes,
+                    )
+                } && !queues.is_empty()
+                {
+                    let primary = queues.remove(0);
+                    let mac = primary.mac_address();
+                    *rng_entropy ^= u64::from_le_bytes([
+                        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0x5A, 0xA5,
+                    ]);
+                    let extra = queues.into_iter().map(MetalNetSmoltcp::Virtio).collect();
+                    return (Some(MetalNetSmoltcp::Virtio(primary)), extra);
+                }
+            }
+        }
+        (None, Vec::new())
+    }
 
-        // Pass 3: Block storage (prefer PCIe NVMe over VirtIO-Blk, respecting capacity filter).
+    unsafe fn probe_block<A: PciConfigAccess, P: PageProvider>(
+        access: &A,
+        devices: &[PciDeviceInfo],
+        direct_map: DirectMapOffset,
+        pages: &mut P,
+        cfg: ProbeConfig,
+        desired_nvme_queues: u16,
+    ) -> (Option<MetalBlockDevice>, Vec<NvmeIoQueue>) {
         let mut block: Option<MetalBlockDevice> = None;
         let mut extra_nvme_queues: Vec<NvmeIoQueue> = Vec::new();
-        let desired_queues = cfg.nvme_queues.max(1);
+        let desired_queues = desired_nvme_queues.max(1);
         let dma_pages = cfg.nvme_dma_pages.max(1);
 
         for dev in devices {
@@ -551,14 +795,6 @@ impl MetalDevices {
             }
         }
 
-        Self {
-            #[cfg(feature = "smoltcp")]
-            nic,
-            block,
-            extra_nvme_queues,
-            rng_entropy,
-            rng_hardware_seeded,
-            ena_tx_placement,
-        }
+        (block, extra_nvme_queues)
     }
 }
