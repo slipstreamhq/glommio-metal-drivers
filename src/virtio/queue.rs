@@ -78,11 +78,26 @@ pub struct SplitVirtqueue {
 
 impl SplitVirtqueue {
     /// Allocates 2 contiguous 4 KiB DMA pages from `pages`, configures
-    /// `queue_idx` on `transport`, and enables the virtqueue.
+    /// `queue_idx` on `transport`, and enables the virtqueue (poll mode).
     pub fn new<P: PageProvider>(
         transport: &VirtioPciTransport,
         queue_idx: u16,
         pages: &mut P,
+    ) -> Result<Self, VirtioError> {
+        Self::new_with_msix(transport, queue_idx, pages, None)
+    }
+
+    /// Allocates 2 contiguous 4 KiB DMA pages from `pages`, optionally binds
+    /// `queue_idx` to MSI-X table entry `msix_entry`, and enables the virtqueue.
+    ///
+    /// Interrupts start suppressed (`VRING_AVAIL_F_NO_INTERRUPT = 1`) so NAPI
+    /// callers can enable them on demand via [`Self::enable_interrupts`] right
+    /// before parking.
+    pub fn new_with_msix<P: PageProvider>(
+        transport: &VirtioPciTransport,
+        queue_idx: u16,
+        pages: &mut P,
+        msix_entry: Option<u16>,
     ) -> Result<Self, VirtioError> {
         let dev_max = transport.max_queue_size(queue_idx);
         if dev_max == 0 {
@@ -99,11 +114,13 @@ impl SplitVirtqueue {
         let avail_phys = PhysAddr::new(ring_phys.as_u64() + AVAIL_OFFSET_IN_RING as u64);
         let used_phys = PhysAddr::new(ring_phys.as_u64() + USED_OFFSET_IN_RING as u64);
 
-        let (actual_size, doorbell_virt) =
-            transport.setup_queue(queue_idx, chosen, desc_phys, avail_phys, used_phys)?;
+        let (actual_size, doorbell_virt) = transport.setup_queue_with_msix(
+            queue_idx, chosen, desc_phys, avail_phys, used_phys, msix_entry,
+        )?;
         debug_assert_eq!(actual_size, chosen);
 
-        // Suppress device interrupts (`VRING_AVAIL_F_NO_INTERRUPT = 1`) for poll-mode operation.
+        // Start with interrupts suppressed (`VRING_AVAIL_F_NO_INTERRUPT = 1`)
+        // until the driver explicitly arms interrupts before parking.
         let avail_flags_ptr =
             // SAFETY: `AVAIL_OFFSET_IN_RING` is within the 8 KiB ring allocation.
             unsafe { ring_virt.as_ptr().add(AVAIL_OFFSET_IN_RING).cast::<u16>() };
@@ -169,6 +186,52 @@ impl SplitVirtqueue {
     #[inline]
     pub const fn ring_phys(&self) -> PhysAddr {
         self.ring_phys
+    }
+
+    /// Returns `true` if the device has published at least one unconsumed
+    /// completion in the used ring.
+    #[inline]
+    pub fn has_used(&self) -> bool {
+        // SAFETY: `used.idx` is written by the device and read volatile here.
+        let device_used_idx = unsafe { ptr::read_volatile(self.used_idx_ptr()) };
+        device_used_idx != self.last_used_idx
+    }
+
+    /// Enables device interrupt notifications for this queue by clearing
+    /// `VRING_AVAIL_F_NO_INTERRUPT` and issuing a `SeqCst` memory fence so a
+    /// subsequent [`Self::has_used`] check cannot be reordered before the store.
+    #[inline]
+    pub fn enable_interrupts(&self) {
+        // SAFETY: `AVAIL_OFFSET_IN_RING` holds `avail.flags` inside the 8 KiB ring.
+        let flags_ptr = unsafe {
+            self.ring_virt
+                .as_ptr()
+                .add(AVAIL_OFFSET_IN_RING)
+                .cast::<u16>()
+        };
+        // SAFETY: Driver owns `avail.flags`.
+        unsafe {
+            ptr::write_volatile(flags_ptr, 0u16);
+        }
+        fence(Ordering::SeqCst);
+    }
+
+    /// Suppresses device interrupt notifications (`VRING_AVAIL_F_NO_INTERRUPT = 1`)
+    /// during NAPI poll bursts.
+    #[inline]
+    pub fn disable_interrupts(&self) {
+        // SAFETY: `AVAIL_OFFSET_IN_RING` holds `avail.flags` inside the 8 KiB ring.
+        let flags_ptr = unsafe {
+            self.ring_virt
+                .as_ptr()
+                .add(AVAIL_OFFSET_IN_RING)
+                .cast::<u16>()
+        };
+        // SAFETY: Driver owns `avail.flags`.
+        unsafe {
+            ptr::write_volatile(flags_ptr, 1u16);
+        }
+        fence(Ordering::Release);
     }
 
     #[inline]

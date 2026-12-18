@@ -174,6 +174,10 @@ if ! grep -q "GLOMMIO_METAL_DRIVERS_SMOKE_PASS" "$LOG_FILE"; then
     echo "error: expected GLOMMIO_METAL_DRIVERS_SMOKE_PASS in serial log" >&2
     exit 1
 fi
+if ! grep -q "msix_irqs=[1-9]" "$LOG_FILE"; then
+    echo "error: expected non-zero PCIe MSI-X interrupt count in serial log" >&2
+    exit 1
+fi
 
 # Verify host-side disk images actually contain the persisted journal-core WAL bytes!
 if ! grep -qa "boot:glommio-metal-drivers" "$WAL_IMG"; then

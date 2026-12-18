@@ -1,10 +1,11 @@
-//! [`smoltcp::phy::Device`] adapters over [`VirtioNet`], [`EnaDevice`], and
-//! the unified [`MetalNetSmoltcp`] transport selector.
+//! Zero-copy, zero-allocation [`smoltcp::phy::Device`] adapters over
+//! [`VirtioNet`], [`EnaDevice`], and the unified [`MetalNetSmoltcp`] selector.
+//!
+//! RX tokens borrow received frames directly out of the NIC's DMA ring and
+//! repost the DMA descriptor on drop; TX tokens let `smoltcp` serialize
+//! Ethernet/IP/TCP frames straight into pre-allocated DMA TX slots.
 
 #![forbid(unsafe_code)]
-
-use alloc::vec;
-use alloc::vec::Vec;
 
 use smoltcp::{
     phy::{self, ChecksumCapabilities, Device, DeviceCapabilities, Medium},
@@ -12,11 +13,12 @@ use smoltcp::{
 };
 
 use crate::{
-    ena::{ENA_MAX_FRAME_LEN, EnaDevice},
-    virtio::net::{MAX_FRAME_LEN, VirtioNet},
+    ena::{EnaDevice, EnaRxBuffer, EnaTx},
+    virtio::net::{VirtioNet, VirtioNetTx, VirtioRxBuffer},
 };
 
-/// Wraps a [`VirtioNet`] device to implement [`smoltcp::phy::Device`].
+/// Wraps a [`VirtioNet`] device to implement [`smoltcp::phy::Device`] with
+/// zero-copy DMA RX/TX pools.
 #[derive(Debug)]
 pub struct VirtioNetSmoltcp {
     inner: VirtioNet,
@@ -46,27 +48,59 @@ impl VirtioNetSmoltcp {
     pub const fn mac_address(&self) -> [u8; 6] {
         self.inner.mac_address()
     }
-}
 
-/// Owned RX Ethernet frame token handed to `smoltcp`.
-#[derive(Debug)]
-pub struct VirtioRxToken {
-    frame: Vec<u8>,
-}
+    /// Returns `true` if PCIe MSI-X interrupts are enabled for RX.
+    #[inline]
+    pub const fn msix_enabled(&self) -> bool {
+        self.inner.msix_enabled()
+    }
 
-impl phy::RxToken for VirtioRxToken {
-    fn consume<R, F>(mut self, f: F) -> R
-    where
-        F: FnOnce(&[u8]) -> R,
-    {
-        f(&mut self.frame)
+    /// Returns `true` if the RX ring has an unconsumed packet.
+    #[inline]
+    pub fn has_rx_pending(&self) -> bool {
+        self.inner.has_rx_pending()
+    }
+
+    /// Arms RX MSI-X interrupts before parking.
+    #[inline]
+    pub fn arm_rx_irq(&self) {
+        self.inner.arm_rx_irq();
+    }
+
+    /// Suppresses RX MSI-X interrupts during NAPI drain bursts.
+    #[inline]
+    pub fn disarm_rx_irq(&self) {
+        self.inner.disarm_rx_irq();
+    }
+
+    /// Returns total TX frames dropped due to ring exhaustion.
+    #[inline]
+    pub const fn tx_drops(&self) -> u64 {
+        self.inner.tx_drops()
     }
 }
 
-/// TX Ethernet frame token transmitting through [`VirtioNet`].
+/// Zero-copy RX Ethernet frame token handed to `smoltcp` directly from the
+/// [`VirtioNet`] DMA RX ring.
+#[derive(Debug)]
+pub struct VirtioRxToken<'a> {
+    buf: VirtioRxBuffer<'a>,
+}
+
+impl phy::RxToken for VirtioRxToken<'_> {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        f(self.buf.as_slice())
+    }
+}
+
+/// Zero-copy TX Ethernet frame token serializing straight into a [`VirtioNetTx`]
+/// DMA buffer slot.
 #[derive(Debug)]
 pub struct VirtioTxToken<'a> {
-    net: &'a mut VirtioNet,
+    tx: &'a mut VirtioNetTx,
 }
 
 impl phy::TxToken for VirtioTxToken<'_> {
@@ -74,16 +108,13 @@ impl phy::TxToken for VirtioTxToken<'_> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buf = vec![0u8; len];
-        let result = f(&mut buf);
-        let _ = self.net.send(&buf);
-        result
+        self.tx.send_in_place(len, f)
     }
 }
 
 impl Device for VirtioNetSmoltcp {
     type RxToken<'a>
-        = VirtioRxToken
+        = VirtioRxToken<'a>
     where
         Self: 'a;
     type TxToken<'a>
@@ -92,22 +123,13 @@ impl Device for VirtioNetSmoltcp {
         Self: 'a;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let mut buf = vec![0u8; MAX_FRAME_LEN];
-        let len = self.inner.try_recv(&mut buf)?;
-        buf.truncate(len);
-        Some((
-            VirtioRxToken { frame: buf },
-            VirtioTxToken {
-                net: &mut self.inner,
-            },
-        ))
+        let (buf, tx) = self.inner.receive_zero_copy()?;
+        Some((VirtioRxToken { buf }, VirtioTxToken { tx }))
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        self.inner.reclaim_tx();
-        Some(VirtioTxToken {
-            net: &mut self.inner,
-        })
+        let tx = self.inner.transmit_handle()?;
+        Some(VirtioTxToken { tx })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -120,7 +142,8 @@ impl Device for VirtioNetSmoltcp {
     }
 }
 
-/// Wraps an AWS [`EnaDevice`] to implement [`smoltcp::phy::Device`].
+/// Wraps an AWS [`EnaDevice`] to implement [`smoltcp::phy::Device`] with
+/// zero-copy DMA RX/TX pools.
 #[derive(Debug)]
 pub struct EnaSmoltcp {
     inner: EnaDevice,
@@ -150,27 +173,58 @@ impl EnaSmoltcp {
     pub const fn mac_address(&self) -> [u8; 6] {
         self.inner.mac_address()
     }
-}
 
-/// Owned RX Ethernet frame token handed from [`EnaDevice`] to `smoltcp`.
-#[derive(Debug)]
-pub struct EnaRxToken {
-    frame: Vec<u8>,
-}
+    /// Returns `true` if PCIe MSI-X interrupts are enabled for RX.
+    #[inline]
+    pub const fn msix_enabled(&self) -> bool {
+        self.inner.msix_enabled()
+    }
 
-impl phy::RxToken for EnaRxToken {
-    fn consume<R, F>(mut self, f: F) -> R
-    where
-        F: FnOnce(&[u8]) -> R,
-    {
-        f(&mut self.frame)
+    /// Returns `true` if the RX CQ has an unconsumed packet.
+    #[inline]
+    pub fn has_rx_pending(&self) -> bool {
+        self.inner.has_rx_pending()
+    }
+
+    /// Unmasks RX CQ MSI-X interrupts before parking.
+    #[inline]
+    pub fn arm_rx_irq(&self) {
+        self.inner.arm_rx_irq();
+    }
+
+    /// Masks RX CQ MSI-X interrupts during NAPI drain bursts.
+    #[inline]
+    pub fn disarm_rx_irq(&self) {
+        self.inner.disarm_rx_irq();
+    }
+
+    /// Returns total TX frames dropped due to ring exhaustion.
+    #[inline]
+    pub const fn tx_drops(&self) -> u64 {
+        self.inner.tx_drops()
     }
 }
 
-/// TX Ethernet frame token transmitting through [`EnaDevice`].
+/// Zero-copy RX Ethernet frame token handed from [`EnaDevice`] to `smoltcp`.
+#[derive(Debug)]
+pub struct EnaRxToken<'a> {
+    buf: EnaRxBuffer<'a>,
+}
+
+impl phy::RxToken for EnaRxToken<'_> {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        f(self.buf.as_slice())
+    }
+}
+
+/// Zero-copy TX Ethernet frame token serializing straight into an [`EnaTx`]
+/// DMA buffer slot.
 #[derive(Debug)]
 pub struct EnaTxToken<'a> {
-    net: &'a mut EnaDevice,
+    tx: &'a mut EnaTx,
 }
 
 impl phy::TxToken for EnaTxToken<'_> {
@@ -178,16 +232,13 @@ impl phy::TxToken for EnaTxToken<'_> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buf = vec![0u8; len];
-        let result = f(&mut buf);
-        let _ = self.net.send(&buf);
-        result
+        self.tx.send_in_place(len, f)
     }
 }
 
 impl Device for EnaSmoltcp {
     type RxToken<'a>
-        = EnaRxToken
+        = EnaRxToken<'a>
     where
         Self: 'a;
     type TxToken<'a>
@@ -196,22 +247,13 @@ impl Device for EnaSmoltcp {
         Self: 'a;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let mut buf = vec![0u8; ENA_MAX_FRAME_LEN];
-        let len = self.inner.try_recv(&mut buf)?;
-        buf.truncate(len);
-        Some((
-            EnaRxToken { frame: buf },
-            EnaTxToken {
-                net: &mut self.inner,
-            },
-        ))
+        let (buf, tx) = self.inner.receive_zero_copy()?;
+        Some((EnaRxToken { buf }, EnaTxToken { tx }))
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        self.inner.reclaim_tx();
-        Some(EnaTxToken {
-            net: &mut self.inner,
-        })
+        let tx = self.inner.transmit_handle()?;
+        Some(EnaTxToken { tx })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -253,30 +295,81 @@ impl MetalNetSmoltcp {
             Self::Ena(_) => "aws-ena",
         }
     }
-}
 
-/// Owned RX Ethernet frame token for [`MetalNetSmoltcp`].
-#[derive(Debug)]
-pub struct MetalRxToken {
-    frame: Vec<u8>,
-}
+    /// Returns `true` if PCIe MSI-X interrupts are active for RX on this NIC.
+    #[inline]
+    pub const fn msix_enabled(&self) -> bool {
+        match self {
+            Self::Virtio(n) => n.msix_enabled(),
+            Self::Ena(n) => n.msix_enabled(),
+        }
+    }
 
-impl phy::RxToken for MetalRxToken {
-    fn consume<R, F>(mut self, f: F) -> R
-    where
-        F: FnOnce(&[u8]) -> R,
-    {
-        f(&mut self.frame)
+    /// Returns `true` if the NIC RX ring currently has at least one pending packet.
+    #[inline]
+    pub fn has_rx_pending(&self) -> bool {
+        match self {
+            Self::Virtio(n) => n.has_rx_pending(),
+            Self::Ena(n) => n.has_rx_pending(),
+        }
+    }
+
+    /// Arms NIC RX MSI-X interrupts right before checking [`Self::has_rx_pending`] and parking.
+    #[inline]
+    pub fn arm_rx_irq(&self) {
+        match self {
+            Self::Virtio(n) => n.arm_rx_irq(),
+            Self::Ena(n) => n.arm_rx_irq(),
+        }
+    }
+
+    /// Suppresses NIC RX MSI-X interrupts during NAPI packet drain bursts.
+    #[inline]
+    pub fn disarm_rx_irq(&self) {
+        match self {
+            Self::Virtio(n) => n.disarm_rx_irq(),
+            Self::Ena(n) => n.disarm_rx_irq(),
+        }
+    }
+
+    /// Returns total TX frames dropped due to ring exhaustion.
+    #[inline]
+    pub const fn tx_drops(&self) -> u64 {
+        match self {
+            Self::Virtio(n) => n.tx_drops(),
+            Self::Ena(n) => n.tx_drops(),
+        }
     }
 }
 
-/// TX Ethernet frame token for [`MetalNetSmoltcp`].
+/// Zero-copy RX Ethernet frame token for [`MetalNetSmoltcp`].
+#[derive(Debug)]
+pub enum MetalRxToken<'a> {
+    /// Zero-copy DMA buffer from [`VirtioNet`].
+    Virtio(VirtioRxBuffer<'a>),
+    /// Zero-copy DMA buffer from [`EnaDevice`].
+    Ena(EnaRxBuffer<'a>),
+}
+
+impl phy::RxToken for MetalRxToken<'_> {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        match self {
+            Self::Virtio(buf) => f(buf.as_slice()),
+            Self::Ena(buf) => f(buf.as_slice()),
+        }
+    }
+}
+
+/// Zero-copy TX Ethernet frame token for [`MetalNetSmoltcp`].
 #[derive(Debug)]
 pub enum MetalTxToken<'a> {
-    /// Transmit via [`VirtioNet`].
-    Virtio(&'a mut VirtioNet),
-    /// Transmit via [`EnaDevice`].
-    Ena(&'a mut EnaDevice),
+    /// Transmit straight into [`VirtioNetTx`] DMA slots.
+    Virtio(&'a mut VirtioNetTx),
+    /// Transmit straight into [`EnaTx`] DMA slots.
+    Ena(&'a mut EnaTx),
 }
 
 impl phy::TxToken for MetalTxToken<'_> {
@@ -284,23 +377,16 @@ impl phy::TxToken for MetalTxToken<'_> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buf = vec![0u8; len];
-        let result = f(&mut buf);
         match self {
-            Self::Virtio(n) => {
-                let _ = n.send(&buf);
-            }
-            Self::Ena(n) => {
-                let _ = n.send(&buf);
-            }
+            Self::Virtio(tx) => tx.send_in_place(len, f),
+            Self::Ena(tx) => tx.send_in_place(len, f),
         }
-        result
     }
 }
 
 impl Device for MetalNetSmoltcp {
     type RxToken<'a>
-        = MetalRxToken
+        = MetalRxToken<'a>
     where
         Self: 'a;
     type TxToken<'a>
@@ -311,30 +397,20 @@ impl Device for MetalNetSmoltcp {
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         match self {
             Self::Virtio(n) => {
-                let mut buf = vec![0u8; MAX_FRAME_LEN];
-                let len = n.try_recv(&mut buf)?;
-                buf.truncate(len);
-                Some((MetalRxToken { frame: buf }, MetalTxToken::Virtio(n)))
+                let (buf, tx) = n.receive_zero_copy()?;
+                Some((MetalRxToken::Virtio(buf), MetalTxToken::Virtio(tx)))
             }
             Self::Ena(n) => {
-                let mut buf = vec![0u8; ENA_MAX_FRAME_LEN];
-                let len = n.try_recv(&mut buf)?;
-                buf.truncate(len);
-                Some((MetalRxToken { frame: buf }, MetalTxToken::Ena(n)))
+                let (buf, tx) = n.receive_zero_copy()?;
+                Some((MetalRxToken::Ena(buf), MetalTxToken::Ena(tx)))
             }
         }
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
         match self {
-            Self::Virtio(n) => {
-                n.reclaim_tx();
-                Some(MetalTxToken::Virtio(n))
-            }
-            Self::Ena(n) => {
-                n.reclaim_tx();
-                Some(MetalTxToken::Ena(n))
-            }
+            Self::Virtio(n) => n.transmit_handle().map(MetalTxToken::Virtio),
+            Self::Ena(n) => n.transmit_handle().map(MetalTxToken::Ena),
         }
     }
 

@@ -2,7 +2,10 @@
 //! decoding, and VirtIO 1.x vendor-specific PCI capability discovery.
 
 use alloc::vec::Vec;
-use core::ptr;
+use core::{
+    ptr,
+    sync::atomic::{Ordering, fence},
+};
 
 use glommio_metal_hal::{
     acpi::PciEcamRegion,
@@ -14,6 +17,9 @@ pub const VIRTIO_PCI_VENDOR_ID: u16 = 0x1AF4;
 
 /// PCI capability ID for vendor-specific capabilities (used by VirtIO 1.0+).
 pub const PCI_CAP_ID_VENDOR: u8 = 0x09;
+
+/// PCI capability ID for MSI-X (`PCIe Base Spec 4.0 Section 7.7.2`).
+pub const PCI_CAP_ID_MSIX: u8 = 0x11;
 
 /// VirtIO 1.x PCI capability types (`cfg_type` byte at cap offset +3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +137,56 @@ pub struct VirtioPciCap {
     pub length: u32,
     /// For [`VirtioPciCapType::NotifyCfg`], multiplier applied to `queue_notify_off`.
     pub notify_off_multiplier: u32,
+}
+
+/// Decoded PCIe MSI-X capability (`cap_id == 0x11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PciMsixCap {
+    /// Byte offset of this capability in PCI configuration space.
+    pub cap_offset: u8,
+    /// Total number of entries in the MSI-X vector table (`1..=2048`).
+    pub table_size: u16,
+    /// BAR index (`0..=5`) holding the MSI-X vector table.
+    pub table_bar: u8,
+    /// Byte offset of the MSI-X vector table inside `table_bar`.
+    pub table_offset: u32,
+    /// BAR index (`0..=5`) holding the Pending Bit Array (PBA).
+    pub pba_bar: u8,
+    /// Byte offset of the PBA inside `pba_bar`.
+    pub pba_offset: u32,
+}
+
+/// Target x86_64 Local APIC destination and IDT vector for a PCIe MSI-X entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MsixRoute {
+    /// Destination hardware Local APIC ID (`0..=255` in xAPIC physical mode).
+    pub dest_apic_id: u32,
+    /// Target x86_64 IDT interrupt vector (for example `0x40..=0x4F`).
+    pub cpu_vector: u8,
+}
+
+impl MsixRoute {
+    /// Creates an [`MsixRoute`] targeting `dest_apic_id` on IDT `cpu_vector`.
+    #[inline]
+    pub const fn new(dest_apic_id: u32, cpu_vector: u8) -> Self {
+        Self {
+            dest_apic_id,
+            cpu_vector,
+        }
+    }
+}
+
+/// Error returned while discovering or programming PCIe MSI-X vectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MsixError {
+    /// PCI function does not advertise an MSI-X capability (`cap_id == 0x11`).
+    NotSupported,
+    /// MSI-X table BAR is missing, not an MMIO BAR, too small, or unmapped.
+    InvalidBar,
+    /// Requested MSI-X table entry index is `>= table_size`.
+    EntryOutOfRange,
+    /// Device did not latch MSI-X Enable in Message Control on readback.
+    EnableFailed,
 }
 
 /// Low-level PCIe configuration space access abstraction (implemented by
@@ -456,4 +512,164 @@ pub fn find_virtio_caps<A: PciConfigAccess>(access: &A, addr: PciAddress) -> Vec
         ptr_off = next;
     }
     caps
+}
+
+/// Walks the PCI capability list of `addr` and returns its MSI-X capability
+/// (`cap_id == 0x11`), if present.
+pub fn find_msix_cap<A: PciConfigAccess>(access: &A, addr: PciAddress) -> Option<PciMsixCap> {
+    let status = access.read_u16(addr, 0x06)?;
+    if (status & (1 << 4)) == 0 {
+        return None;
+    }
+    let mut ptr_off = access.read_u8(addr, 0x34)? & !0x3;
+    let mut visited = 0usize;
+    while ptr_off >= 0x40 && visited < 48 {
+        visited += 1;
+        let dw0 = access.read_u32(addr, u16::from(ptr_off))?;
+        let cap_id = (dw0 & 0xFF) as u8;
+        let next = ((dw0 >> 8) & 0xFF) as u8 & !0x3;
+
+        if cap_id == PCI_CAP_ID_MSIX {
+            let msg_ctrl = (dw0 >> 16) as u16;
+            let table_size = (msg_ctrl & 0x07FF) + 1;
+            let dw1 = access.read_u32(addr, u16::from(ptr_off) + 4)?;
+            let dw2 = access.read_u32(addr, u16::from(ptr_off) + 8)?;
+            return Some(PciMsixCap {
+                cap_offset: ptr_off,
+                table_size,
+                table_bar: (dw1 & 0x7) as u8,
+                table_offset: dw1 & !0x7,
+                pba_bar: (dw2 & 0x7) as u8,
+                pba_offset: dw2 & !0x7,
+            });
+        }
+
+        if next == 0 || next == ptr_off {
+            break;
+        }
+        ptr_off = next;
+    }
+    None
+}
+
+/// Encodes an x86_64 Local APIC physical-mode MSI-X message
+/// `(msg_addr_lo, msg_addr_hi, msg_data)` per Intel SDM Vol. 3A 10.11.
+#[inline]
+pub const fn x86_lapic_msix_message(route: MsixRoute) -> (u32, u32, u32) {
+    let addr_lo = 0xFEE0_0000u32 | ((route.dest_apic_id & 0xFF) << 12);
+    let addr_hi = 0u32;
+    // Edge-triggered, fixed delivery mode (bits 10:8 = 0), target IDT vector.
+    let data = route.cpu_vector as u32;
+    (addr_lo, addr_hi, data)
+}
+
+/// Enables PCIe MSI-X on `dev`, masks all unused table entries, and programs
+/// each `(table_index, MsixRoute)` pair to deliver edge-triggered Local APIC
+/// interrupts on x86_64.
+///
+/// # Safety
+///
+/// The memory BAR containing `dev`'s MSI-X vector table must be mapped
+/// readable/writable as uncacheable MMIO at `direct_map.phys_to_virt(bar_phys)`,
+/// and every programmed `MsixRoute::cpu_vector` must have a valid IDT handler
+/// installed on the destination CPU before device interrupts are unmasked.
+pub unsafe fn configure_msix<A: PciConfigAccess>(
+    access: &A,
+    dev: &PciDeviceInfo,
+    direct_map: DirectMapOffset,
+    entries: &[(u16, MsixRoute)],
+) -> Result<PciMsixCap, MsixError> {
+    let cap = find_msix_cap(access, dev.addr).ok_or(MsixError::NotSupported)?;
+    for &(idx, _) in entries {
+        if idx >= cap.table_size {
+            return Err(MsixError::EntryOutOfRange);
+        }
+    }
+
+    let table_bytes = u64::from(cap.table_size) * 16;
+    let bar = dev
+        .bars
+        .get(usize::from(cap.table_bar))
+        .and_then(|b| *b)
+        .ok_or(MsixError::InvalidBar)?;
+    let table_virt = match bar {
+        PciBar::Memory { base, size, .. } => {
+            let end = u64::from(cap.table_offset)
+                .checked_add(table_bytes)
+                .ok_or(MsixError::InvalidBar)?;
+            if end > size {
+                return Err(MsixError::InvalidBar);
+            }
+            let phys = base
+                .checked_add(u64::from(cap.table_offset))
+                .ok_or(MsixError::InvalidBar)?;
+            direct_map
+                .phys_to_virt(phys)
+                .ok_or(MsixError::InvalidBar)?
+                .as_u64() as usize
+        }
+        PciBar::Io { .. } => return Err(MsixError::InvalidBar),
+    };
+
+    // Ensure Memory Space + Bus Master are enabled and legacy INTx is disabled.
+    enable_memory_and_bus_master(access, dev.addr);
+
+    let ctrl_off = u16::from(cap.cap_offset) + 2;
+    let orig_ctrl = access
+        .read_u16(dev.addr, ctrl_off)
+        .ok_or(MsixError::EnableFailed)?;
+
+    // Enable MSI-X (bit 15) with Function Mask (bit 14) held while programming entries.
+    const MSIX_ENABLE: u16 = 1 << 15;
+    const MSIX_FUNC_MASK: u16 = 1 << 14;
+    access.write_u16(dev.addr, ctrl_off, orig_ctrl | MSIX_ENABLE | MSIX_FUNC_MASK);
+
+    // Mask every entry in the MSI-X table first.
+    for i in 0..usize::from(cap.table_size) {
+        let ctrl_ptr = ptr::with_exposed_provenance_mut::<u32>(table_virt + i * 16 + 12);
+        // SAFETY: `table_virt + table_bytes` verified inside mapped MSI-X BAR above.
+        unsafe {
+            ptr::write_volatile(ctrl_ptr, 1u32);
+        }
+    }
+
+    // Program and unmask each requested entry.
+    for &(idx, route) in entries {
+        let (addr_lo, addr_hi, data) = x86_lapic_msix_message(route);
+        let entry_base = table_virt + usize::from(idx) * 16;
+        // SAFETY: `idx < cap.table_size`, verified within mapped MSI-X table BAR.
+        unsafe {
+            ptr::write_volatile(ptr::with_exposed_provenance_mut::<u32>(entry_base), addr_lo);
+            ptr::write_volatile(
+                ptr::with_exposed_provenance_mut::<u32>(entry_base + 4),
+                addr_hi,
+            );
+            ptr::write_volatile(
+                ptr::with_exposed_provenance_mut::<u32>(entry_base + 8),
+                data,
+            );
+            fence(Ordering::Release);
+            // Clear entry mask bit (bit 0 = 0).
+            ptr::write_volatile(
+                ptr::with_exposed_provenance_mut::<u32>(entry_base + 12),
+                0u32,
+            );
+        }
+    }
+
+    // Release Function Mask while keeping MSI-X Enable set, then verify on readback.
+    fence(Ordering::SeqCst);
+    access.write_u16(
+        dev.addr,
+        ctrl_off,
+        (orig_ctrl | MSIX_ENABLE) & !MSIX_FUNC_MASK,
+    );
+    let readback = access
+        .read_u16(dev.addr, ctrl_off)
+        .ok_or(MsixError::EnableFailed)?;
+    if (readback & MSIX_ENABLE) == 0 {
+        return Err(MsixError::EnableFailed);
+    }
+
+    Ok(cap)
 }

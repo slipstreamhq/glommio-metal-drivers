@@ -340,3 +340,193 @@ fn ena_descriptors_and_attributes_match_hardware_abi() {
     assert_eq!(attrs.max_mtu, 9001);
     assert_eq!(attrs.phys_addr_width, 48);
 }
+
+#[test]
+fn pci_msix_capability_discovery_and_table_programming() {
+    use glommio_metal_hal::addr::DirectMapOffset;
+
+    use crate::pci::{
+        MsixError, MsixRoute, PCI_CAP_ID_MSIX, PciDeviceInfo, configure_msix, find_msix_cap,
+        x86_lapic_msix_message,
+    };
+
+    assert_eq!(
+        x86_lapic_msix_message(MsixRoute::new(3, 0x42)),
+        (0xFEE0_3000, 0, 0x42)
+    );
+
+    let mock = MockPciSpace::new_virtio_blk();
+    // Append an MSI-X capability at 0x80 linked from Cap 3 (0x64):
+    // table_size = 4 (encoded as 3), table_bar = 1, table_offset = 0x000, pba_bar = 1, pba_offset = 0x800.
+    {
+        let mut cfg = mock.cfg.borrow_mut();
+        cfg[0x65] = 0x80; // next ptr from Cap 3 -> 0x80
+        cfg[0x80] = PCI_CAP_ID_MSIX;
+        cfg[0x81] = 0x00;
+        cfg[0x82..0x84].copy_from_slice(&3u16.to_le_bytes()); // table_size - 1 = 3 => 4 entries
+        cfg[0x84..0x88].copy_from_slice(&1u32.to_le_bytes()); // BAR 1, offset 0
+        cfg[0x88..0x8C].copy_from_slice(&(0x0800u32 | 1u32).to_le_bytes()); // BAR 1, PBA 0x800
+    }
+
+    let addr = PciAddress::new(0, 0, 2, 0);
+    let cap = find_msix_cap(&mock, addr).expect("MSI-X capability found");
+    assert_eq!(cap.cap_offset, 0x80);
+    assert_eq!(cap.table_size, 4);
+    assert_eq!(cap.table_bar, 1);
+    assert_eq!(cap.table_offset, 0);
+    assert_eq!(cap.pba_bar, 1);
+    assert_eq!(cap.pba_offset, 0x800);
+
+    // Host-allocated 4 KiB mock BAR 1 holding the MSI-X table.
+    let mut bar1_mem = vec![0u32; 1024];
+    let bar1_addr = bar1_mem.as_mut_ptr().expose_provenance() as u64;
+    let mut dev = PciDeviceInfo {
+        addr,
+        vendor_id: VIRTIO_PCI_VENDOR_ID,
+        device_id: VIRTIO_BLK_DEVICE_ID_MODERN,
+        class_code: 0x01,
+        subclass: 0x00,
+        prog_if: 0x00,
+        revision_id: 0,
+        header_type: 0,
+        bars: [None; 6],
+    };
+    dev.bars[1] = Some(PciBar::Memory {
+        base: PhysAddr::new(bar1_addr),
+        size: 4096,
+        is_64bit: false,
+        prefetchable: false,
+    });
+    let dm = DirectMapOffset::identity(1u64 << 47);
+
+    // Out-of-range entry index must fail cleanly without touching the table.
+    let err = unsafe { configure_msix(&mock, &dev, dm, &[(4, MsixRoute::new(0, 0x40))]) };
+    assert_eq!(err, Err(MsixError::EntryOutOfRange));
+
+    // Program entry 1 -> APIC ID 2, vector 0x41.
+    let configured = unsafe { configure_msix(&mock, &dev, dm, &[(1, MsixRoute::new(2, 0x41))]) }
+        .expect("configure_msix succeeds");
+    assert_eq!(configured.table_size, 4);
+
+    // Verify PCI Command enabled Memory + Bus Master and disabled legacy INTx (bit 10).
+    let cmd = mock.read_u16(addr, 0x04).unwrap();
+    assert_eq!(cmd & 0x0406, 0x0406);
+
+    // Verify MSI-X Message Control has Enable=1 (bit 15) and Function Mask=0 (bit 14).
+    let msg_ctrl = mock.read_u16(addr, 0x82).unwrap();
+    assert_ne!(msg_ctrl & (1 << 15), 0);
+    assert_eq!(msg_ctrl & (1 << 14), 0);
+
+    // Verify unused entries 0, 2, 3 remain masked (`vector_control == 1`), and entry 1 is programmed + unmasked.
+    assert_eq!(bar1_mem[3], 1);
+    assert_eq!(bar1_mem[4], 0xFEE0_2000);
+    assert_eq!(bar1_mem[5], 0);
+    assert_eq!(bar1_mem[6], 0x41);
+    assert_eq!(bar1_mem[7], 0);
+    assert_eq!(bar1_mem[11], 1);
+    assert_eq!(bar1_mem[15], 1);
+}
+
+#[test]
+fn virtio_net_zero_copy_rx_repost_and_zero_copy_tx_in_place() {
+    use crate::virtio::net::{VIRTIO_NET_HDR_LEN, VirtioNetRx, VirtioNetTx};
+
+    // --- 1. Zero-copy RX + interrupt flag toggle + RAII repost on Drop ---
+    let mut rx_ring = vec![0u64; (2 * PAGE_SIZE_4K as usize) / 8];
+    let rx_ring_ptr = NonNull::new(rx_ring.as_mut_ptr().cast::<u8>()).unwrap();
+    let mut rx_pool = vec![0u8; 4 * 2048];
+    let rx_pool_ptr = NonNull::new(rx_pool.as_mut_ptr()).unwrap();
+    let rx_pool_phys = PhysAddr::new(0x4000_0000);
+
+    // SAFETY: Exclusively owned test buffers.
+    let rxq =
+        unsafe { SplitVirtqueue::from_raw_for_test(rx_ring_ptr, PhysAddr::new(0x10_0000), 8) };
+    rxq.disable_interrupts();
+    // SAFETY: Avail flags at offset 2048 inside `rx_ring`.
+    assert_eq!(
+        unsafe { ptr::read_volatile(rx_ring_ptr.as_ptr().add(2048).cast::<u16>()) },
+        1
+    );
+    rxq.enable_interrupts();
+    assert_eq!(
+        unsafe { ptr::read_volatile(rx_ring_ptr.as_ptr().add(2048).cast::<u16>()) },
+        0
+    );
+
+    let mut rx = unsafe { VirtioNetRx::from_raw_for_test(rxq, rx_pool_ptr, rx_pool_phys, 4) };
+    assert!(!rx.has_pending());
+    assert!(rx.try_recv_zero_copy().is_none());
+
+    // Simulate NIC writing a 60-byte Ethernet frame after the 12-byte VirtIO header in slot 0.
+    let payload = [0xABu8; 60];
+    rx_pool[VIRTIO_NET_HDR_LEN..VIRTIO_NET_HDR_LEN + 60].copy_from_slice(&payload);
+    // Find head descriptor that was posted for slot 0 (avail.ring[0]) and complete it in `used`.
+    unsafe {
+        let head = ptr::read_volatile(rx_ring_ptr.as_ptr().add(2048 + 4).cast::<u16>());
+        let used_base = rx_ring_ptr.as_ptr().add(PAGE_SIZE_4K as usize);
+        ptr::write_volatile(
+            used_base.add(4).cast::<VirtqUsedElem>(),
+            VirtqUsedElem {
+                id: u32::from(head),
+                len: (VIRTIO_NET_HDR_LEN + 60) as u32,
+            },
+        );
+        ptr::write_volatile(used_base.add(2).cast::<u16>(), 1u16);
+    }
+
+    assert!(rx.has_pending());
+    let avail_before =
+        unsafe { ptr::read_volatile(rx_ring_ptr.as_ptr().add(2048 + 2).cast::<u16>()) };
+    {
+        let buf = rx.try_recv_zero_copy().expect("zero-copy RX frame");
+        assert_eq!(buf.as_slice(), &payload);
+        // Prove true zero-copy: slice pointer points directly into `rx_pool`!
+        let expected_ptr = unsafe { rx_pool_ptr.as_ptr().add(VIRTIO_NET_HDR_LEN) } as usize;
+        assert_eq!(buf.as_slice().as_ptr() as usize, expected_ptr);
+        // Slot must NOT be reposted while `buf` is still borrowed.
+        let avail_during =
+            unsafe { ptr::read_volatile(rx_ring_ptr.as_ptr().add(2048 + 2).cast::<u16>()) };
+        assert_eq!(avail_during, avail_before);
+    }
+    // Dropping `buf` reposts slot 0 automatically.
+    let avail_after =
+        unsafe { ptr::read_volatile(rx_ring_ptr.as_ptr().add(2048 + 2).cast::<u16>()) };
+    assert_eq!(avail_after, avail_before.wrapping_add(1));
+
+    // --- 2. Zero-copy TX in-place + full-ring scratch drop accounting ---
+    let mut tx_ring = vec![0u64; (2 * PAGE_SIZE_4K as usize) / 8];
+    let tx_ring_ptr = NonNull::new(tx_ring.as_mut_ptr().cast::<u8>()).unwrap();
+    let mut tx_pool = vec![0xFFu8; 2 * 2048];
+    let tx_pool_ptr = NonNull::new(tx_pool.as_mut_ptr()).unwrap();
+    let tx_pool_phys = PhysAddr::new(0x5000_0000);
+
+    let txq =
+        unsafe { SplitVirtqueue::from_raw_for_test(tx_ring_ptr, PhysAddr::new(0x20_0000), 8) };
+    let mut tx = unsafe { VirtioNetTx::from_raw_for_test(txq, tx_pool_ptr, tx_pool_phys, 2) };
+    assert!(tx.has_free_slot());
+
+    let mut observed_tx_ptr = 0usize;
+    tx.send_in_place(42, |dst| {
+        observed_tx_ptr = dst.as_ptr() as usize;
+        dst.fill(0x5C);
+    });
+    // Prove true zero-copy TX: `dst` pointed directly into `tx_pool` slot 0 after 12B header!
+    let expected_tx_ptr = unsafe { tx_pool_ptr.as_ptr().add(VIRTIO_NET_HDR_LEN) } as usize;
+    assert_eq!(observed_tx_ptr, expected_tx_ptr);
+    assert_eq!(&tx_pool[..VIRTIO_NET_HDR_LEN], &[0u8; VIRTIO_NET_HDR_LEN]);
+    assert_eq!(
+        &tx_pool[VIRTIO_NET_HDR_LEN..VIRTIO_NET_HDR_LEN + 42],
+        &[0x5Cu8; 42]
+    );
+
+    // Exhaust the 2nd slot, then verify 3rd `send_in_place` falls back cleanly with zero panic.
+    tx.send_in_place(16, |dst| dst.fill(0x33));
+    assert!(!tx.has_free_slot());
+    assert_eq!(tx.tx_drops(), 0);
+    let dropped_len = tx.send_in_place(64, |dst| {
+        dst.fill(0x99);
+        dst.len()
+    });
+    assert_eq!(dropped_len, 64);
+    assert_eq!(tx.tx_drops(), 1);
+}

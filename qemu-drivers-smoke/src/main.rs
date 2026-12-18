@@ -22,7 +22,7 @@ use actor_core::{
     local_mailbox, run_actor_with_handles,
 };
 use glommio_metal_drivers::{
-    EcamRegion, MetalNetSmoltcp, NvmeController, VirtioBlk, VirtioNet, VirtioRng,
+    EcamRegion, MetalNetSmoltcp, MsixRoute, NvmeController, VirtioBlk, VirtioNet, VirtioRng,
     smoltcp::{
         iface::{Config as IfaceConfig, Interface, PollResult, SocketSet},
         socket::tcp::{self, State as TcpState},
@@ -44,7 +44,8 @@ use glommio_metal_hal::{
 use glommio_metal_runtime::{
     MetalActorRuntime, MetalClock, MetalExecutor, MetalExecutorConfig,
     arch::x86_64_irq::{ApicHltIdle, calibrate_tsc, init_local_apic_timer, install_idt},
-    now, sleep, spawn_local, yield_now,
+    device_irq_count, device_irq_vector, now, sleep, spawn_local, timeout, wait_for_device_irq,
+    yield_now,
 };
 use glommio_metal_shardheap::{
     install as install_shardheap, install_clock as install_shardheap_clock, shardheap::ShardAlloc,
@@ -250,6 +251,12 @@ pub unsafe extern "efiapi" fn efi_main(
     let mut blk_dev = None;
     let mut nvme_ctrl = None;
     let mut net_dev = None;
+    let bsp_apic_id = cpuid_initial_apic_id();
+    const NET_IRQ_SLOT: u8 = 0;
+    let net_msix_route = MsixRoute::new(
+        bsp_apic_id,
+        device_irq_vector(NET_IRQ_SLOT).expect("valid IRQ slot"),
+    );
 
     for dev in &devices {
         if VirtioRng::matches(dev) && rng_dev.is_none() {
@@ -278,9 +285,10 @@ pub unsafe extern "efiapi" fn efi_main(
                 nvme_ctrl = Some(ctrl);
             }
         } else if VirtioNet::matches(dev) && net_dev.is_none() {
-            let res =
-                with_frame_provider(|p| unsafe { VirtioNet::init(&ecam, dev, direct_map, p) })
-                    .expect("frame provider");
+            let res = with_frame_provider(|p| unsafe {
+                VirtioNet::init_with_msix(&ecam, dev, direct_map, p, Some(net_msix_route))
+            })
+            .expect("frame provider");
             if let Ok(n) = res {
                 net_dev = Some(n);
             }
@@ -291,6 +299,10 @@ pub unsafe extern "efiapi" fn efi_main(
     let mut blk = blk_dev.expect("4 MiB virtio-blk-pci WAL disk not found");
     let mut nvme = nvme_ctrl.expect("PCIe NVMe controller not found");
     let net = net_dev.expect("virtio-net-pci device not found");
+    assert!(
+        net.msix_enabled(),
+        "virtio-net-pci should have PCIe MSI-X enabled on QEMU q35"
+    );
 
     // 5. Verify `virtio-rng` hardware entropy.
     let mut entropy = [0u8; 32];
@@ -425,10 +437,10 @@ pub unsafe extern "efiapi" fn efi_main(
     let clock = MetalClock::new(cal, boot_tsc, rdtsc);
     // SAFETY: `install_idt` and `init_local_apic_timer` completed above.
     let idle = Arc::new(unsafe { ApicHltIdle::new() });
-    let cfg = MetalExecutorConfig::spin(cpuid_initial_apic_id(), clock).with_idle_strategy(idle);
+    let cfg = MetalExecutorConfig::spin(bsp_apic_id, clock).with_idle_strategy(idle);
     let executor = MetalExecutor::new(cfg);
 
-    let (served_requests, mac_out) = executor.run(async move {
+    let (served_requests, mac_out, tx_drops) = executor.run(async move {
         let id_gen = Rc::new(ActorIdGenerator::new(NodeId(0), ShardId(0)));
         let actor_id = id_gen.next_id();
         let (actor_tx, actor_rx) =
@@ -533,13 +545,28 @@ pub unsafe extern "efiapi" fn efi_main(
                 }
             }
 
-            // Flush outgoing packets immediately, then yield / sleep 1 ms via APIC timer.
+            // Flush outgoing packets immediately, then park in `STI; HLT` waiting
+            // for a hardware PCIe MSI-X RX interrupt (250 ms fallback timeout).
             let flush_ms = (now().as_nanos() / 1_000_000) as i64;
-            let activity = iface.poll(SmolInstant::from_millis(flush_ms), &mut nic, &mut sockets);
+            let flush_now = SmolInstant::from_millis(flush_ms);
+            let activity = iface.poll(flush_now, &mut nic, &mut sockets);
             if matches!(activity, PollResult::SocketStateChanged) {
                 yield_now().await;
             } else {
-                sleep(Duration::from_millis(1)).await;
+                let wait_budget = iface
+                    .poll_delay(flush_now, &sockets)
+                    .map(|d| Duration::from_micros(d.total_micros()).max(Duration::from_millis(1)))
+                    .unwrap_or(Duration::from_millis(250))
+                    .min(Duration::from_millis(250));
+                let _ = timeout(
+                    wait_budget,
+                    wait_for_device_irq(NET_IRQ_SLOT, || {
+                        nic.arm_rx_irq();
+                        nic.has_rx_pending()
+                    }),
+                )
+                .await;
+                nic.disarm_rx_irq();
             }
         }
 
@@ -552,14 +579,21 @@ pub unsafe extern "efiapi" fn efi_main(
 
         actor_ref.tell(HttpActorMsg::Stop).await.unwrap();
         assert_eq!(actor_task.await, ExitReason::Normal);
-        (served, mac)
+        (served, mac, nic.tx_drops())
     });
+
+    let msix_irqs = device_irq_count(NET_IRQ_SLOT);
+    assert!(
+        msix_irqs > 0,
+        "expected live PCIe MSI-X interrupts on virtio-net RX (got 0)"
+    );
+    assert_eq!(tx_drops, 0, "expected zero TX drops during HTTP smoke test");
 
     ShardAlloc::maintain();
     ShardAlloc::trim();
     let _ = writeln!(
         serial,
-        "[drivers-smoke] virtio-net + smoltcp + actor-core HTTP OK (requests={served_requests}, mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
+        "[drivers-smoke] virtio-net + smoltcp + actor-core HTTP OK (requests={served_requests}, msix_irqs={msix_irqs}, tx_drops={tx_drops}, mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
         mac_out[0], mac_out[1], mac_out[2], mac_out[3], mac_out[4], mac_out[5]
     );
     let _ = writeln!(serial, "GLOMMIO_METAL_DRIVERS_SMOKE_PASS");

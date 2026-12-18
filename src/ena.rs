@@ -5,9 +5,10 @@
 //! (`AQ` / `ACQ` / `AENQ`), and TX/RX I/O submission and completion queues
 //! matching the Linux/DPDK `ena_com` ABI.
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec, vec::Vec};
 use core::{
     ptr::{self, NonNull},
+    slice,
     sync::atomic::{Ordering, fence},
 };
 
@@ -16,7 +17,10 @@ use glommio_metal_hal::{
     slab::PageProvider,
 };
 
-use crate::pci::{PciBar, PciConfigAccess, PciDeviceInfo, enable_memory_and_bus_master};
+use crate::pci::{
+    MsixRoute, PciBar, PciConfigAccess, PciDeviceInfo, configure_msix,
+    enable_memory_and_bus_master, find_msix_cap,
+};
 
 /// Amazon PCI vendor ID (`0x1D0F`).
 pub const AMAZON_PCI_VENDOR_ID: u16 = 0x1D0F;
@@ -103,6 +107,10 @@ const RX_DESC_COMP_REQ: u8 = 1 << 4;
 const RX_CDESC_PHASE_SHIFT: u32 = 24;
 const RX_CDESC_FIRST: u32 = 1 << 26;
 const RX_CDESC_LAST: u32 = 1 << 27;
+
+// ENA CQ interrupt flags (`ena_admin_aq_create_cq_cmd::cq_caps_1` and `ena_eth_io_intr_reg`).
+const CQ_CAPS1_INTERRUPT_MODE_ENABLED: u8 = 1 << 5;
+const ENA_INTR_REG_UNMASK: u32 = 1 << 30;
 
 const ADMIN_QUEUE_DEPTH: u16 = 32;
 const AENQ_DEPTH: u16 = 16;
@@ -400,27 +408,10 @@ pub enum EnaTxPlacement {
     },
 }
 
-/// Pure-Rust poll-mode AWS ENA network driver (`BAR 0` + optional `BAR 2` LLQ).
+/// Disjoint TX submission/completion ring and DMA buffer pool for [`EnaDevice`].
 #[derive(Debug)]
-pub struct EnaDevice {
-    reg_bar_virt: usize,
-    mmio_resp_virt: NonNull<EnaMmioReadResp>,
-    mmio_resp_phys: PhysAddr,
-    mmio_seq: u16,
-    readless_mmio: bool,
-    attrs: EnaDeviceAttributes,
+pub struct EnaTx {
     tx_placement: EnaTxPlacement,
-
-    // Admin queue state.
-    aq_virt: NonNull<EnaAdminAqEntry>,
-    acq_virt: NonNull<EnaAdminAcqEntry>,
-    aq_tail: u16,
-    aq_phase: bool,
-    acq_head: u16,
-    acq_phase: bool,
-    next_cmd_id: u16,
-
-    // TX queue state (QID 0).
     tx_sq_virt: NonNull<EnaEthIoTxDesc>,
     tx_cq_virt: NonNull<EnaEthIoTxCdesc>,
     tx_sq_db: usize,
@@ -431,17 +422,492 @@ pub struct EnaDevice {
     tx_pool_virt: NonNull<u8>,
     tx_pool_phys: PhysAddr,
     tx_free_slots: Vec<u16>,
+    drop_scratch: Box<[u8; ENA_MAX_FRAME_LEN]>,
+    tx_drops: u64,
+}
 
-    // RX queue state (QID 1).
+// SAFETY: `EnaTx` exclusively owns its TX DMA rings, buffer pool, and doorbell MMIO.
+unsafe impl Send for EnaTx {}
+
+struct EnaTxSlotGuard<'a> {
+    free_slots: &'a mut Vec<u16>,
+    slot: Option<u16>,
+}
+
+impl Drop for EnaTxSlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            self.free_slots.push(slot);
+        }
+    }
+}
+
+impl EnaTx {
+    /// Reclaims completed TX DMA slots from the TX completion ring.
+    pub fn reclaim_tx(&mut self) -> usize {
+        let mask = u32::from(IO_QUEUE_DEPTH - 1);
+        let mut reclaimed = 0usize;
+        loop {
+            let idx = (self.tx_cq_head & mask) as usize;
+            // SAFETY: `idx < IO_QUEUE_DEPTH` fits inside our 4 KiB TX CQ page.
+            let cdesc_ptr = unsafe { self.tx_cq_virt.as_ptr().add(idx) };
+            // SAFETY: Volatile read of TX CQE phase flag.
+            let flags = unsafe { ptr::read_volatile(ptr::addr_of!((*cdesc_ptr).flags)) };
+            if (flags & 1) != u8::from(self.tx_cq_phase) {
+                break;
+            }
+            fence(Ordering::Acquire);
+            // SAFETY: Hardware finished writing this TX completion entry.
+            let cdesc = unsafe { ptr::read_volatile(cdesc_ptr) };
+            if cdesc.req_id < IO_QUEUE_DEPTH {
+                self.tx_free_slots.push(cdesc.req_id);
+            }
+            self.tx_cq_head = self.tx_cq_head.wrapping_add(1);
+            if (self.tx_cq_head & mask) == 0 {
+                self.tx_cq_phase = !self.tx_cq_phase;
+            }
+            reclaimed += 1;
+        }
+        reclaimed
+    }
+
+    /// Returns `true` if at least one TX DMA buffer slot is free (after reclaiming).
+    #[inline]
+    pub fn has_free_slot(&mut self) -> bool {
+        self.reclaim_tx();
+        !self.tx_free_slots.is_empty()
+    }
+
+    /// Total frames dropped due to TX queue exhaustion or invalid frame length.
+    #[inline]
+    pub const fn tx_drops(&self) -> u64 {
+        self.tx_drops
+    }
+
+    fn submit_slot(&mut self, slot: u16, frame_len: usize) {
+        let byte_off = usize::from(slot) * SLOT_STRIDE;
+        let buf_phys = PhysAddr::new(self.tx_pool_phys.as_u64() + byte_off as u64);
+        let mask = u32::from(IO_QUEUE_DEPTH - 1);
+        let ring_idx = (self.tx_sq_tail & mask) as usize;
+
+        match self.tx_placement {
+            EnaTxPlacement::HostMemory => {
+                let desc = EnaEthIoTxDesc::single_buffer(
+                    buf_phys,
+                    frame_len as u16,
+                    0,
+                    slot,
+                    self.tx_sq_phase,
+                );
+                // SAFETY: `ring_idx < IO_QUEUE_DEPTH` fits inside our 4 KiB TX SQ page.
+                unsafe {
+                    ptr::write_volatile(self.tx_sq_virt.as_ptr().add(ring_idx), desc);
+                }
+            }
+            EnaTxPlacement::LowLatencyQueue { llq_ring_virt } => {
+                let hdr_len = frame_len.min(LLQ_MAX_INLINE_HEADER);
+                let rem_len = frame_len - hdr_len;
+                let rem_phys = if rem_len > 0 {
+                    PhysAddr::new(buf_phys.as_u64() + hdr_len as u64)
+                } else {
+                    PhysAddr::new(0)
+                };
+                let desc = EnaEthIoTxDesc::single_buffer(
+                    rem_phys,
+                    rem_len as u16,
+                    hdr_len as u8,
+                    slot,
+                    self.tx_sq_phase,
+                );
+                let mut entry = [0u8; LLQ_ENTRY_BYTES];
+                // SAFETY: `EnaEthIoTxDesc` is 16 bytes, `#[repr(C)]`, fits at `entry[0..16]`.
+                unsafe {
+                    ptr::write_unaligned(entry.as_mut_ptr().cast::<EnaEthIoTxDesc>(), desc);
+                    let hdr_src =
+                        slice::from_raw_parts(self.tx_pool_virt.as_ptr().add(byte_off), hdr_len);
+                    entry[LLQ_HEADER_OFFSET..LLQ_HEADER_OFFSET + hdr_len].copy_from_slice(hdr_src);
+                }
+                fence(Ordering::Release);
+                let dst = llq_ring_virt + ring_idx * LLQ_ENTRY_BYTES;
+                // Push the 128-byte LLQ entry into device memory BAR 2 in 64-bit chunks.
+                for w in 0..(LLQ_ENTRY_BYTES / 8) {
+                    let word = u64::from_le_bytes(entry[w * 8..(w + 1) * 8].try_into().unwrap());
+                    // SAFETY: `dst` lies inside mapped LLQ BAR 2 region.
+                    unsafe {
+                        ptr::write_volatile(
+                            ptr::with_exposed_provenance_mut::<u64>(dst + w * 8),
+                            word,
+                        );
+                    }
+                }
+            }
+        }
+
+        fence(Ordering::Release);
+        self.tx_sq_tail = self.tx_sq_tail.wrapping_add(1);
+        if (self.tx_sq_tail & mask) == 0 {
+            self.tx_sq_phase = !self.tx_sq_phase;
+        }
+        // SAFETY: `tx_sq_db` is the BAR 0 doorbell address returned by `CREATE_SQ`.
+        unsafe {
+            ptr::write_volatile(
+                ptr::with_exposed_provenance_mut::<u32>(self.tx_sq_db),
+                self.tx_sq_tail,
+            );
+        }
+    }
+
+    /// Zero-copy transmit: passes a mutable slice directly inside a free TX DMA
+    /// slot to `f`, then submits the descriptor and rings the TX doorbell.
+    pub fn send_in_place<R, F>(&mut self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        self.reclaim_tx();
+        let maybe_slot = if len > 0 && len <= ENA_MAX_FRAME_LEN {
+            self.tx_free_slots.pop()
+        } else {
+            None
+        };
+
+        if let Some(slot) = maybe_slot {
+            let byte_off = usize::from(slot) * SLOT_STRIDE;
+            let mut guard = EnaTxSlotGuard {
+                free_slots: &mut self.tx_free_slots,
+                slot: Some(slot),
+            };
+            // SAFETY: `slot` is exclusively owned in `tx_pool_virt` until submitted.
+            let result = unsafe {
+                let dst = slice::from_raw_parts_mut(self.tx_pool_virt.as_ptr().add(byte_off), len);
+                f(dst)
+            };
+            guard.slot = None;
+            drop(guard);
+            self.submit_slot(slot, len);
+            result
+        } else {
+            self.tx_drops = self.tx_drops.saturating_add(1);
+            if len <= self.drop_scratch.len() {
+                f(&mut self.drop_scratch[..len])
+            } else {
+                let mut oversized = vec![0u8; len];
+                f(&mut oversized)
+            }
+        }
+    }
+
+    /// Transmits a raw Ethernet frame (`frame.len() <= ENA_MAX_FRAME_LEN`).
+    pub fn send(&mut self, frame: &[u8]) -> Result<(), EnaError> {
+        if frame.is_empty() || frame.len() > ENA_MAX_FRAME_LEN {
+            return Err(EnaError::InvalidFrame);
+        }
+        self.reclaim_tx();
+        let slot = self.tx_free_slots.pop().ok_or(EnaError::QueueFull)?;
+        let byte_off = usize::from(slot) * SLOT_STRIDE;
+        // SAFETY: Exclusive TX DMA slot buffer.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                frame.as_ptr(),
+                self.tx_pool_virt.as_ptr().add(byte_off),
+                frame.len(),
+            );
+        }
+        self.submit_slot(slot, frame.len());
+        Ok(())
+    }
+}
+
+/// Disjoint RX submission/completion ring and DMA buffer pool for [`EnaDevice`].
+#[derive(Debug)]
+pub struct EnaRx {
     rx_sq_virt: NonNull<EnaEthIoRxDesc>,
     rx_cq_virt: NonNull<EnaEthIoRxCdescBase>,
     rx_sq_db: usize,
+    rx_intr_unmask_reg: usize,
     rx_sq_tail: u32,
     rx_sq_phase: bool,
     rx_cq_head: u32,
     rx_cq_phase: bool,
     rx_pool_virt: NonNull<u8>,
     rx_pool_phys: PhysAddr,
+    /// Pre-allocated reassembly buffer used only for rare multi-descriptor RX frames.
+    reassembly_buf: Box<[u8; ENA_MAX_FRAME_LEN]>,
+}
+
+// SAFETY: `EnaRx` exclusively owns its RX DMA rings, buffer pool, and MMIO doorbells.
+unsafe impl Send for EnaRx {}
+
+#[derive(Debug, Clone, Copy)]
+enum EnaRxBacking {
+    /// Zero-copy direct view into `rx_pool_virt[slot]` (common single-fragment path).
+    Direct {
+        slot: u16,
+        offset: usize,
+        len: usize,
+    },
+    /// Pre-allocated reassembly buffer (multi-descriptor RX fallback; fragment slots already reposted).
+    Reassembled { len: usize },
+}
+
+/// Zero-copy guard borrowing a received Ethernet frame directly from [`EnaRx`].
+///
+/// Reposts the underlying DMA slot back to hardware and rings the RX doorbell
+/// automatically when dropped.
+#[derive(Debug)]
+pub struct EnaRxBuffer<'a> {
+    rx: &'a mut EnaRx,
+    backing: EnaRxBacking,
+}
+
+impl EnaRxBuffer<'_> {
+    /// Returns the received Ethernet frame bytes.
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self.backing {
+            EnaRxBacking::Direct { slot, offset, len } => {
+                let base = usize::from(slot) * SLOT_STRIDE + offset;
+                // SAFETY: `slot` completed by hardware (`Acquire` fence ran) and
+                // will not be reposted until `Drop`.
+                unsafe { slice::from_raw_parts(self.rx.rx_pool_virt.as_ptr().add(base), len) }
+            }
+            EnaRxBacking::Reassembled { len } => &self.rx.reassembly_buf[..len],
+        }
+    }
+}
+
+impl Drop for EnaRxBuffer<'_> {
+    fn drop(&mut self) {
+        if let EnaRxBacking::Direct { slot, .. } = self.backing {
+            self.rx.post_rx_slot(slot);
+            self.rx.ring_rx_doorbell();
+        }
+    }
+}
+
+impl EnaRx {
+    fn post_rx_slot(&mut self, slot: u16) {
+        let mask = u32::from(IO_QUEUE_DEPTH - 1);
+        let ring_idx = (self.rx_sq_tail & mask) as usize;
+        let buf_phys =
+            PhysAddr::new(self.rx_pool_phys.as_u64() + (usize::from(slot) * SLOT_STRIDE) as u64);
+        let desc = EnaEthIoRxDesc::single_buffer(
+            buf_phys,
+            ENA_MAX_FRAME_LEN as u16,
+            slot,
+            self.rx_sq_phase,
+        );
+        // SAFETY: `ring_idx < IO_QUEUE_DEPTH` fits inside our 4 KiB RX SQ page.
+        unsafe {
+            ptr::write_volatile(self.rx_sq_virt.as_ptr().add(ring_idx), desc);
+        }
+        self.rx_sq_tail = self.rx_sq_tail.wrapping_add(1);
+        if (self.rx_sq_tail & mask) == 0 {
+            self.rx_sq_phase = !self.rx_sq_phase;
+        }
+    }
+
+    #[inline]
+    fn ring_rx_doorbell(&self) {
+        fence(Ordering::Release);
+        // SAFETY: `rx_sq_db` is the BAR 0 doorbell address returned by `CREATE_SQ`.
+        unsafe {
+            ptr::write_volatile(
+                ptr::with_exposed_provenance_mut::<u32>(self.rx_sq_db),
+                self.rx_sq_tail,
+            );
+        }
+    }
+
+    /// Returns `true` if the RX completion ring has at least one unconsumed CQE.
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        let mask = u32::from(IO_QUEUE_DEPTH - 1);
+        let idx = (self.rx_cq_head & mask) as usize;
+        // SAFETY: `idx < IO_QUEUE_DEPTH` fits inside our 4 KiB RX CQ page.
+        let ptr = unsafe { self.rx_cq_virt.as_ptr().add(idx) };
+        // SAFETY: Volatile read of CQE status word to check phase bit.
+        let status = unsafe { ptr::read_volatile(ptr::addr_of!((*ptr).status)) };
+        ((status >> RX_CDESC_PHASE_SHIFT) & 1) == u32::from(self.rx_cq_phase)
+    }
+
+    /// Unmasks RX CQ MSI-X interrupts in Nitro (`INTR_UNMASK`, zero delay)
+    /// followed by a `SeqCst` fence before checking [`Self::has_pending`].
+    #[inline]
+    pub fn arm_irq(&self) {
+        if self.rx_intr_unmask_reg != 0 {
+            // SAFETY: `rx_intr_unmask_reg` is the mapped BAR 0 register from `CREATE_CQ`.
+            unsafe {
+                ptr::write_volatile(
+                    ptr::with_exposed_provenance_mut::<u32>(self.rx_intr_unmask_reg),
+                    ENA_INTR_REG_UNMASK,
+                );
+            }
+            fence(Ordering::SeqCst);
+        }
+    }
+
+    /// Masks RX CQ MSI-X interrupts during NAPI packet drain bursts.
+    #[inline]
+    pub fn disarm_irq(&self) {
+        if self.rx_intr_unmask_reg != 0 {
+            // SAFETY: `rx_intr_unmask_reg` is the mapped BAR 0 register from `CREATE_CQ`.
+            unsafe {
+                ptr::write_volatile(
+                    ptr::with_exposed_provenance_mut::<u32>(self.rx_intr_unmask_reg),
+                    0u32,
+                );
+            }
+            fence(Ordering::Release);
+        }
+    }
+
+    /// Pops one received Ethernet frame directly out of the RX DMA ring
+    /// (zero-copy on the single-descriptor fast path, zero-allocation on
+    /// multi-descriptor reassembly).
+    pub fn try_recv_zero_copy(&mut self) -> Option<EnaRxBuffer<'_>> {
+        let mask = u32::from(IO_QUEUE_DEPTH - 1);
+        loop {
+            let first_idx = (self.rx_cq_head & mask) as usize;
+            // SAFETY: `first_idx < IO_QUEUE_DEPTH` fits inside our 4 KiB RX CQ page.
+            let first_ptr = unsafe { self.rx_cq_virt.as_ptr().add(first_idx) };
+            // SAFETY: Volatile read of status word to check phase bit.
+            let status = unsafe { ptr::read_volatile(ptr::addr_of!((*first_ptr).status)) };
+            if ((status >> RX_CDESC_PHASE_SHIFT) & 1) != u32::from(self.rx_cq_phase) {
+                return None;
+            }
+
+            // Fast path: single-descriptor frame (`FIRST` and `LAST` both set).
+            if (status & RX_CDESC_FIRST) != 0 && (status & RX_CDESC_LAST) != 0 {
+                fence(Ordering::Acquire);
+                // SAFETY: Hardware completed writing this RX CQE.
+                let cdesc = unsafe { ptr::read_volatile(first_ptr) };
+                self.rx_cq_head = self.rx_cq_head.wrapping_add(1);
+                if (self.rx_cq_head & mask) == 0 {
+                    self.rx_cq_phase = !self.rx_cq_phase;
+                }
+                let slot = cdesc.req_id;
+                let pkt_off = usize::from(cdesc.offset);
+                let frag_len = usize::from(cdesc.length);
+                if slot < IO_QUEUE_DEPTH
+                    && frag_len > 0
+                    && pkt_off.saturating_add(frag_len) <= SLOT_STRIDE
+                {
+                    return Some(EnaRxBuffer {
+                        rx: self,
+                        backing: EnaRxBacking::Direct {
+                            slot,
+                            offset: pkt_off,
+                            len: frag_len,
+                        },
+                    });
+                }
+                if slot < IO_QUEUE_DEPTH {
+                    self.post_rx_slot(slot);
+                    self.ring_rx_doorbell();
+                }
+                continue;
+            }
+
+            // Slow path: gather multi-descriptor packet into pre-allocated reassembly buffer.
+            let mut total = 0usize;
+            let mut reposted = false;
+            let mut frags_consumed = 0u16;
+            let mut spins = 0u32;
+            while frags_consumed < IO_QUEUE_DEPTH {
+                let idx = (self.rx_cq_head & mask) as usize;
+                // SAFETY: `idx < IO_QUEUE_DEPTH`.
+                let cdesc_ptr = unsafe { self.rx_cq_virt.as_ptr().add(idx) };
+                // SAFETY: Volatile read of status word for phase verification.
+                let st = unsafe { ptr::read_volatile(ptr::addr_of!((*cdesc_ptr).status)) };
+                if ((st >> RX_CDESC_PHASE_SHIFT) & 1) != u32::from(self.rx_cq_phase) {
+                    spins += 1;
+                    if spins >= MAX_POLL_ITERS {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                    continue;
+                }
+                spins = 0;
+                frags_consumed += 1;
+                fence(Ordering::Acquire);
+                // SAFETY: Hardware completed writing this RX CQE.
+                let cdesc = unsafe { ptr::read_volatile(cdesc_ptr) };
+
+                self.rx_cq_head = self.rx_cq_head.wrapping_add(1);
+                if (self.rx_cq_head & mask) == 0 {
+                    self.rx_cq_phase = !self.rx_cq_phase;
+                }
+
+                let slot = cdesc.req_id;
+                if slot < IO_QUEUE_DEPTH {
+                    let pkt_off = if (st & RX_CDESC_FIRST) != 0 {
+                        usize::from(cdesc.offset)
+                    } else {
+                        0
+                    };
+                    let frag_len = usize::from(cdesc.length);
+                    let slot_base = usize::from(slot) * SLOT_STRIDE;
+                    if pkt_off.saturating_add(frag_len) <= SLOT_STRIDE {
+                        let copy_len =
+                            frag_len.min(self.reassembly_buf.len().saturating_sub(total));
+                        if copy_len > 0 {
+                            // SAFETY: RX buffer completed by device, `Acquire` fence ran.
+                            unsafe {
+                                ptr::copy_nonoverlapping(
+                                    self.rx_pool_virt.as_ptr().add(slot_base + pkt_off),
+                                    self.reassembly_buf.as_mut_ptr().add(total),
+                                    copy_len,
+                                );
+                            }
+                            total += copy_len;
+                        }
+                    }
+                    self.post_rx_slot(slot);
+                    reposted = true;
+                }
+
+                if (st & RX_CDESC_LAST) != 0 {
+                    break;
+                }
+            }
+
+            if reposted {
+                self.ring_rx_doorbell();
+            }
+            if total > 0 {
+                return Some(EnaRxBuffer {
+                    rx: self,
+                    backing: EnaRxBacking::Reassembled { len: total },
+                });
+            }
+        }
+    }
+}
+
+/// Pure-Rust AWS ENA network driver (`BAR 0` + optional `BAR 2` LLQ) with
+/// zero-copy DMA RX/TX pools and optional PCIe MSI-X RX interrupts.
+#[derive(Debug)]
+pub struct EnaDevice {
+    reg_bar_virt: usize,
+    mmio_resp_virt: NonNull<EnaMmioReadResp>,
+    mmio_resp_phys: PhysAddr,
+    mmio_seq: u16,
+    readless_mmio: bool,
+    attrs: EnaDeviceAttributes,
+    msix_enabled: bool,
+
+    // Admin queue state.
+    aq_virt: NonNull<EnaAdminAqEntry>,
+    acq_virt: NonNull<EnaAdminAcqEntry>,
+    aq_tail: u16,
+    aq_phase: bool,
+    acq_head: u16,
+    acq_phase: bool,
+    next_cmd_id: u16,
+
+    // Disjoint TX (QID 0) and RX (QID 1) queue pairs.
+    tx: EnaTx,
+    rx: EnaRx,
 }
 
 // SAFETY: `EnaDevice` exclusively owns its DMA rings, buffer pools, and MMIO mapping.
@@ -461,8 +927,8 @@ impl EnaDevice {
             )
     }
 
-    /// Initializes an AWS ENA device at `dev`, resets the controller, negotiates
-    /// attributes/MTU/LLQ, creates one TX and one RX poll-mode queue pair, and
+    /// Initializes a poll-mode AWS ENA device at `dev`, resets the controller,
+    /// negotiates attributes/MTU/LLQ, creates one TX and one RX queue pair, and
     /// pre-posts all RX DMA buffers.
     ///
     /// # Safety
@@ -474,6 +940,26 @@ impl EnaDevice {
         dev: &PciDeviceInfo,
         direct_map: DirectMapOffset,
         pages: &mut P,
+    ) -> Result<Self, EnaError> {
+        // SAFETY: Caller guarantees mapped MMIO BARs.
+        unsafe { Self::init_with_msix(access, dev, direct_map, pages, None) }
+    }
+
+    /// Initializes an AWS ENA device at `dev` and, when `rx_msix` is
+    /// `Some(route)`, enables PCIe MSI-X and binds the RX completion queue to
+    /// `route` (falling back cleanly to poll mode if MSI-X is unavailable).
+    ///
+    /// # Safety
+    ///
+    /// `dev`'s memory BARs (`BAR 0`, `BAR 2` when present, and MSI-X table BAR)
+    /// must be mapped readable/writable as MMIO via `direct_map`, and an IDT
+    /// handler must already be installed at `route.cpu_vector`.
+    pub unsafe fn init_with_msix<A: PciConfigAccess, P: PageProvider>(
+        access: &A,
+        dev: &PciDeviceInfo,
+        direct_map: DirectMapOffset,
+        pages: &mut P,
+        rx_msix: Option<MsixRoute>,
     ) -> Result<Self, EnaError> {
         if !Self::matches(dev) {
             return Err(EnaError::NotEnaDevice);
@@ -554,7 +1040,7 @@ impl EnaDevice {
                 mac_addr: [0; 6],
                 max_mtu: 1500,
             },
-            tx_placement: EnaTxPlacement::HostMemory,
+            msix_enabled: false,
             aq_virt: aq_raw.cast::<EnaAdminAqEntry>(),
             acq_virt: acq_raw.cast::<EnaAdminAcqEntry>(),
             aq_tail: 0,
@@ -562,25 +1048,34 @@ impl EnaDevice {
             acq_head: 0,
             acq_phase: true,
             next_cmd_id: 0,
-            tx_sq_virt: tx_sq_raw.cast::<EnaEthIoTxDesc>(),
-            tx_cq_virt: tx_cq_raw.cast::<EnaEthIoTxCdesc>(),
-            tx_sq_db: 0,
-            tx_sq_tail: 0,
-            tx_sq_phase: true,
-            tx_cq_head: 0,
-            tx_cq_phase: true,
-            tx_pool_virt,
-            tx_pool_phys,
-            tx_free_slots,
-            rx_sq_virt: rx_sq_raw.cast::<EnaEthIoRxDesc>(),
-            rx_cq_virt: rx_cq_raw.cast::<EnaEthIoRxCdescBase>(),
-            rx_sq_db: 0,
-            rx_sq_tail: 0,
-            rx_sq_phase: true,
-            rx_cq_head: 0,
-            rx_cq_phase: true,
-            rx_pool_virt,
-            rx_pool_phys,
+            tx: EnaTx {
+                tx_placement: EnaTxPlacement::HostMemory,
+                tx_sq_virt: tx_sq_raw.cast::<EnaEthIoTxDesc>(),
+                tx_cq_virt: tx_cq_raw.cast::<EnaEthIoTxCdesc>(),
+                tx_sq_db: 0,
+                tx_sq_tail: 0,
+                tx_sq_phase: true,
+                tx_cq_head: 0,
+                tx_cq_phase: true,
+                tx_pool_virt,
+                tx_pool_phys,
+                tx_free_slots,
+                drop_scratch: Box::new([0u8; ENA_MAX_FRAME_LEN]),
+                tx_drops: 0,
+            },
+            rx: EnaRx {
+                rx_sq_virt: rx_sq_raw.cast::<EnaEthIoRxDesc>(),
+                rx_cq_virt: rx_cq_raw.cast::<EnaEthIoRxCdescBase>(),
+                rx_sq_db: 0,
+                rx_intr_unmask_reg: 0,
+                rx_sq_tail: 0,
+                rx_sq_phase: true,
+                rx_cq_head: 0,
+                rx_cq_phase: true,
+                rx_pool_virt,
+                rx_pool_phys,
+                reassembly_buf: Box::new([0u8; ENA_MAX_FRAME_LEN]),
+            },
         };
 
         // 1. Register read-less MMIO response address and verify device ready.
@@ -633,8 +1128,22 @@ impl EnaDevice {
             None
         };
 
-        // 6. Create TX CQ (entry size = 2 dwords = 8B) + TX SQ.
-        let tx_cq_idx = ena.create_io_cq(tx_cq_phys, 2, IO_QUEUE_DEPTH)?;
+        // 5b. Optionally configure PCIe MSI-X for RX CQ notifications.
+        // On AWS Nitro ENA, entry 0 is reserved for management/AENQ when >= 2 vectors exist.
+        let mut rx_msix_entry = None;
+        if let Some(route) = rx_msix
+            && let Some(cap) = find_msix_cap(access, dev.addr)
+        {
+            let entry_idx = if cap.table_size >= 2 { 1u16 } else { 0u16 };
+            // SAFETY: Caller guarantees mapped MSI-X BAR and installed IDT stub.
+            if unsafe { configure_msix(access, dev, direct_map, &[(entry_idx, route)]) }.is_ok() {
+                rx_msix_entry = Some(u32::from(entry_idx));
+                ena.msix_enabled = true;
+            }
+        }
+
+        // 6. Create TX CQ (entry size = 2 dwords = 8B, poll mode) + TX SQ.
+        let (tx_cq_idx, _) = ena.create_io_cq(tx_cq_phys, 2, IO_QUEUE_DEPTH, None)?;
         let (tx_policy, tx_sq_ba) = if use_llq.is_some() {
             (PLACEMENT_DEV_LLQ, PhysAddr::new(0))
         } else {
@@ -642,16 +1151,22 @@ impl EnaDevice {
         };
         let (tx_db_off, tx_llq_off) =
             ena.create_io_sq(SQ_DIR_TX, tx_policy, tx_cq_idx, IO_QUEUE_DEPTH, tx_sq_ba)?;
-        ena.tx_sq_db = ena.reg_bar_virt + tx_db_off as usize;
-        ena.tx_placement = match use_llq {
+        ena.tx.tx_sq_db = ena.reg_bar_virt + tx_db_off as usize;
+        ena.tx.tx_placement = match use_llq {
             Some(mem_virt) => EnaTxPlacement::LowLatencyQueue {
                 llq_ring_virt: mem_virt + tx_llq_off as usize,
             },
             None => EnaTxPlacement::HostMemory,
         };
 
-        // 7. Create RX CQ (entry size = 4 dwords = 16B) + RX SQ (always host memory).
-        let rx_cq_idx = ena.create_io_cq(rx_cq_phys, 4, IO_QUEUE_DEPTH)?;
+        // 7. Create RX CQ (entry size = 4 dwords = 16B, optional MSI-X) + RX SQ (always host memory).
+        let (rx_cq_idx, rx_intr_unmask_off) =
+            ena.create_io_cq(rx_cq_phys, 4, IO_QUEUE_DEPTH, rx_msix_entry)?;
+        if rx_msix_entry.is_some() && rx_intr_unmask_off != 0 {
+            ena.rx.rx_intr_unmask_reg = ena.reg_bar_virt + rx_intr_unmask_off as usize;
+        } else {
+            ena.msix_enabled = false;
+        }
         let (rx_db_off, _) = ena.create_io_sq(
             SQ_DIR_RX,
             PLACEMENT_HOST,
@@ -659,13 +1174,13 @@ impl EnaDevice {
             IO_QUEUE_DEPTH,
             rx_sq_phys,
         )?;
-        ena.rx_sq_db = ena.reg_bar_virt + rx_db_off as usize;
+        ena.rx.rx_sq_db = ena.reg_bar_virt + rx_db_off as usize;
 
         // 8. Pre-post all RX buffers and ring RX SQ doorbell.
         for slot in 0..IO_QUEUE_DEPTH {
-            ena.post_rx_slot(slot);
+            ena.rx.post_rx_slot(slot);
         }
-        ena.ring_rx_doorbell();
+        ena.rx.ring_rx_doorbell();
 
         Ok(ena)
     }
@@ -870,19 +1385,29 @@ impl EnaDevice {
         cq_phys: PhysAddr,
         entry_size_words: u8,
         depth: u16,
-    ) -> Result<u16, EnaError> {
+        msix_vector: Option<u32>,
+    ) -> Result<(u16, u32), EnaError> {
         let mut cmd = EnaAdminAqEntry::default();
         cmd.common.opcode = AQ_OP_CREATE_CQ;
-        // word 1 (`data[0]`): cq_caps_1 (0 = polling), cq_caps_2 (entry_size_words), cq_depth.
-        cmd.data[0] = (u32::from(entry_size_words & 0x1F) << 8) | (u32::from(depth) << 16);
-        // word 2 (`data[1]`): msix_vector = 0xFFFF_FFFF (unused in polling mode).
-        cmd.data[1] = 0xFFFF_FFFF;
+        let cq_caps_1 = if msix_vector.is_some() {
+            CQ_CAPS1_INTERRUPT_MODE_ENABLED
+        } else {
+            0
+        };
+        // word 1 (`data[0]`): cq_caps_1, cq_caps_2 (entry_size_words), cq_depth.
+        cmd.data[0] = u32::from(cq_caps_1)
+            | (u32::from(entry_size_words & 0x1F) << 8)
+            | (u32::from(depth) << 16);
+        // word 2 (`data[1]`): msix_vector (0xFFFF_FFFF = polling).
+        cmd.data[1] = msix_vector.unwrap_or(0xFFFF_FFFF);
         // words 3..4 (`data[2..4]`): `cq_ba: EnaCommonMemAddr`.
         let ba = EnaCommonMemAddr::from_phys(cq_phys);
         cmd.data[2] = ba.mem_addr_low;
         cmd.data[3] = u32::from(ba.mem_addr_high);
         let resp = self.exec_admin_cmd(cmd)?;
-        Ok((resp.data[0] & 0xFFFF) as u16)
+        let cq_idx = (resp.data[0] & 0xFFFF) as u16;
+        let intr_unmask_off = resp.data[3];
+        Ok((cq_idx, intr_unmask_off))
     }
 
     fn create_io_sq(
@@ -927,230 +1452,76 @@ impl EnaDevice {
     /// Returns the negotiated TX queue placement mode (Host vs LLQ).
     #[inline]
     pub const fn tx_placement(&self) -> EnaTxPlacement {
-        self.tx_placement
+        self.tx.tx_placement
     }
 
-    fn post_rx_slot(&mut self, slot: u16) {
-        let mask = u32::from(IO_QUEUE_DEPTH - 1);
-        let ring_idx = (self.rx_sq_tail & mask) as usize;
-        let buf_phys =
-            PhysAddr::new(self.rx_pool_phys.as_u64() + (usize::from(slot) * SLOT_STRIDE) as u64);
-        let desc = EnaEthIoRxDesc::single_buffer(
-            buf_phys,
-            ENA_MAX_FRAME_LEN as u16,
-            slot,
-            self.rx_sq_phase,
-        );
-        // SAFETY: `ring_idx < IO_QUEUE_DEPTH` fits inside our 4 KiB RX SQ page.
-        unsafe {
-            ptr::write_volatile(self.rx_sq_virt.as_ptr().add(ring_idx), desc);
-        }
-        self.rx_sq_tail = self.rx_sq_tail.wrapping_add(1);
-        if (self.rx_sq_tail & mask) == 0 {
-            self.rx_sq_phase = !self.rx_sq_phase;
-        }
-    }
-
+    /// Returns `true` if PCIe MSI-X interrupts are active for the RX CQ.
     #[inline]
-    fn ring_rx_doorbell(&self) {
-        fence(Ordering::Release);
-        // SAFETY: `rx_sq_db` is the BAR 0 doorbell address returned by `CREATE_SQ`.
-        unsafe {
-            ptr::write_volatile(
-                ptr::with_exposed_provenance_mut::<u32>(self.rx_sq_db),
-                self.rx_sq_tail,
-            );
+    pub const fn msix_enabled(&self) -> bool {
+        self.msix_enabled
+    }
+
+    /// Returns `true` if the RX completion queue has an unconsumed packet.
+    #[inline]
+    pub fn has_rx_pending(&self) -> bool {
+        self.rx.has_pending()
+    }
+
+    /// Unmasks RX CQ MSI-X interrupts right before checking [`Self::has_rx_pending`] and parking.
+    #[inline]
+    pub fn arm_rx_irq(&self) {
+        if self.msix_enabled {
+            self.rx.arm_irq();
         }
+    }
+
+    /// Masks RX CQ MSI-X interrupts during NAPI drain bursts.
+    #[inline]
+    pub fn disarm_rx_irq(&self) {
+        if self.msix_enabled {
+            self.rx.disarm_irq();
+        }
+    }
+
+    /// Total frames dropped due to TX queue exhaustion.
+    #[inline]
+    pub const fn tx_drops(&self) -> u64 {
+        self.tx.tx_drops()
     }
 
     /// Reclaims completed TX DMA slots from the TX completion ring.
+    #[inline]
     pub fn reclaim_tx(&mut self) -> usize {
-        let mask = u32::from(IO_QUEUE_DEPTH - 1);
-        let mut reclaimed = 0usize;
-        loop {
-            let idx = (self.tx_cq_head & mask) as usize;
-            // SAFETY: `idx < IO_QUEUE_DEPTH` fits inside our 4 KiB TX CQ page.
-            let cdesc_ptr = unsafe { self.tx_cq_virt.as_ptr().add(idx) };
-            // SAFETY: Volatile read of TX CQE phase flag.
-            let flags = unsafe { ptr::read_volatile(ptr::addr_of!((*cdesc_ptr).flags)) };
-            if (flags & 1) != u8::from(self.tx_cq_phase) {
-                break;
-            }
-            fence(Ordering::Acquire);
-            // SAFETY: Hardware finished writing this TX completion entry.
-            let cdesc = unsafe { ptr::read_volatile(cdesc_ptr) };
-            if cdesc.req_id < IO_QUEUE_DEPTH {
-                self.tx_free_slots.push(cdesc.req_id);
-            }
-            self.tx_cq_head = self.tx_cq_head.wrapping_add(1);
-            if (self.tx_cq_head & mask) == 0 {
-                self.tx_cq_phase = !self.tx_cq_phase;
-            }
-            reclaimed += 1;
-        }
-        reclaimed
+        self.tx.reclaim_tx()
+    }
+
+    /// Pops one received frame zero-copy along with a disjoint mutable handle
+    /// to the TX ring (matching `smoltcp::phy::Device::receive`).
+    #[inline]
+    pub fn receive_zero_copy(&mut self) -> Option<(EnaRxBuffer<'_>, &mut EnaTx)> {
+        let rx_buf = self.rx.try_recv_zero_copy()?;
+        Some((rx_buf, &mut self.tx))
+    }
+
+    /// Returns a mutable TX handle if at least one TX DMA slot is free.
+    #[inline]
+    pub fn transmit_handle(&mut self) -> Option<&mut EnaTx> {
+        self.tx.has_free_slot().then_some(&mut self.tx)
     }
 
     /// Transmits a raw Ethernet frame (`frame.len() <= ENA_MAX_FRAME_LEN`).
+    #[inline]
     pub fn send(&mut self, frame: &[u8]) -> Result<(), EnaError> {
-        if frame.is_empty() || frame.len() > ENA_MAX_FRAME_LEN {
-            return Err(EnaError::InvalidFrame);
-        }
-        self.reclaim_tx();
-        let slot = self.tx_free_slots.pop().ok_or(EnaError::QueueFull)?;
-
-        let byte_off = usize::from(slot) * SLOT_STRIDE;
-        let buf_phys = PhysAddr::new(self.tx_pool_phys.as_u64() + byte_off as u64);
-        // SAFETY: Exclusive TX DMA slot buffer.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                frame.as_ptr(),
-                self.tx_pool_virt.as_ptr().add(byte_off),
-                frame.len(),
-            );
-        }
-
-        let mask = u32::from(IO_QUEUE_DEPTH - 1);
-        let ring_idx = (self.tx_sq_tail & mask) as usize;
-
-        match self.tx_placement {
-            EnaTxPlacement::HostMemory => {
-                let desc = EnaEthIoTxDesc::single_buffer(
-                    buf_phys,
-                    frame.len() as u16,
-                    0,
-                    slot,
-                    self.tx_sq_phase,
-                );
-                // SAFETY: `ring_idx < IO_QUEUE_DEPTH` fits inside our 4 KiB TX SQ page.
-                unsafe {
-                    ptr::write_volatile(self.tx_sq_virt.as_ptr().add(ring_idx), desc);
-                }
-            }
-            EnaTxPlacement::LowLatencyQueue { llq_ring_virt } => {
-                let hdr_len = frame.len().min(LLQ_MAX_INLINE_HEADER);
-                let rem_len = frame.len() - hdr_len;
-                let rem_phys = if rem_len > 0 {
-                    PhysAddr::new(buf_phys.as_u64() + hdr_len as u64)
-                } else {
-                    PhysAddr::new(0)
-                };
-                let desc = EnaEthIoTxDesc::single_buffer(
-                    rem_phys,
-                    rem_len as u16,
-                    hdr_len as u8,
-                    slot,
-                    self.tx_sq_phase,
-                );
-                let mut entry = [0u8; LLQ_ENTRY_BYTES];
-                // SAFETY: `EnaEthIoTxDesc` is 16 bytes, `#[repr(C)]`, fits at `entry[0..16]`.
-                unsafe {
-                    ptr::write_unaligned(entry.as_mut_ptr().cast::<EnaEthIoTxDesc>(), desc);
-                }
-                entry[LLQ_HEADER_OFFSET..LLQ_HEADER_OFFSET + hdr_len]
-                    .copy_from_slice(&frame[..hdr_len]);
-                fence(Ordering::Release);
-                let dst = llq_ring_virt + ring_idx * LLQ_ENTRY_BYTES;
-                // Push the 128-byte LLQ entry into device memory BAR 2 in 64-bit chunks.
-                for w in 0..(LLQ_ENTRY_BYTES / 8) {
-                    let word = u64::from_le_bytes(entry[w * 8..(w + 1) * 8].try_into().unwrap());
-                    // SAFETY: `dst` lies inside mapped LLQ BAR 2 region.
-                    unsafe {
-                        ptr::write_volatile(
-                            ptr::with_exposed_provenance_mut::<u64>(dst + w * 8),
-                            word,
-                        );
-                    }
-                }
-            }
-        }
-
-        fence(Ordering::Release);
-        self.tx_sq_tail = self.tx_sq_tail.wrapping_add(1);
-        if (self.tx_sq_tail & mask) == 0 {
-            self.tx_sq_phase = !self.tx_sq_phase;
-        }
-        // SAFETY: `tx_sq_db` is the BAR 0 doorbell address returned by `CREATE_SQ`.
-        unsafe {
-            ptr::write_volatile(
-                ptr::with_exposed_provenance_mut::<u32>(self.tx_sq_db),
-                self.tx_sq_tail,
-            );
-        }
-        Ok(())
+        self.tx.send(frame)
     }
 
     /// Polls for one received Ethernet frame, copies it into `out`, and
     /// immediately reposts the consumed RX DMA buffer(s).
     pub fn try_recv(&mut self, out: &mut [u8]) -> Option<usize> {
-        let mask = u32::from(IO_QUEUE_DEPTH - 1);
-        let first_idx = (self.rx_cq_head & mask) as usize;
-        // SAFETY: `first_idx < IO_QUEUE_DEPTH` fits inside our 4 KiB RX CQ page.
-        let first_ptr = unsafe { self.rx_cq_virt.as_ptr().add(first_idx) };
-        // SAFETY: Volatile read of status word to check phase bit.
-        let status = unsafe { ptr::read_volatile(ptr::addr_of!((*first_ptr).status)) };
-        if ((status >> RX_CDESC_PHASE_SHIFT) & 1) != u32::from(self.rx_cq_phase) {
-            return None;
-        }
-
-        // Gather all fragments from `FIRST` through `LAST`.
-        let mut total = 0usize;
-        let mut reposted = false;
-        loop {
-            let idx = (self.rx_cq_head & mask) as usize;
-            // SAFETY: `idx < IO_QUEUE_DEPTH`.
-            let cdesc_ptr = unsafe { self.rx_cq_virt.as_ptr().add(idx) };
-            // SAFETY: Volatile read of status word for phase verification.
-            let st = unsafe { ptr::read_volatile(ptr::addr_of!((*cdesc_ptr).status)) };
-            if ((st >> RX_CDESC_PHASE_SHIFT) & 1) != u32::from(self.rx_cq_phase) {
-                // Multi-descriptor packet still in flight; keep polling until LAST arrives.
-                core::hint::spin_loop();
-                continue;
-            }
-            fence(Ordering::Acquire);
-            // SAFETY: Hardware completed writing this RX CQE.
-            let cdesc = unsafe { ptr::read_volatile(cdesc_ptr) };
-
-            self.rx_cq_head = self.rx_cq_head.wrapping_add(1);
-            if (self.rx_cq_head & mask) == 0 {
-                self.rx_cq_phase = !self.rx_cq_phase;
-            }
-
-            let slot = cdesc.req_id;
-            if slot < IO_QUEUE_DEPTH {
-                let pkt_off = if (st & RX_CDESC_FIRST) != 0 {
-                    usize::from(cdesc.offset)
-                } else {
-                    0
-                };
-                let frag_len = usize::from(cdesc.length);
-                let slot_base = usize::from(slot) * SLOT_STRIDE;
-                if pkt_off.saturating_add(frag_len) <= SLOT_STRIDE {
-                    let copy_len = frag_len.min(out.len().saturating_sub(total));
-                    if copy_len > 0 {
-                        // SAFETY: RX buffer completed by device, `Acquire` fence ran.
-                        unsafe {
-                            ptr::copy_nonoverlapping(
-                                self.rx_pool_virt.as_ptr().add(slot_base + pkt_off),
-                                out.as_mut_ptr().add(total),
-                                copy_len,
-                            );
-                        }
-                        total += copy_len;
-                    }
-                }
-                self.post_rx_slot(slot);
-                reposted = true;
-            }
-
-            if (st & RX_CDESC_LAST) != 0 {
-                break;
-            }
-        }
-
-        if reposted {
-            self.ring_rx_doorbell();
-        }
-        (total > 0).then_some(total)
+        let buf = self.rx.try_recv_zero_copy()?;
+        let data = buf.as_slice();
+        let copy_len = data.len().min(out.len());
+        out[..copy_len].copy_from_slice(&data[..copy_len]);
+        (copy_len > 0).then_some(copy_len)
     }
 }

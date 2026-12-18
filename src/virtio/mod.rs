@@ -18,6 +18,9 @@ use crate::pci::{
 /// VirtIO 1.0+ version feature bit (`VIRTIO_F_VERSION_1`, bit 32).
 pub const VIRTIO_F_VERSION_1: u64 = 1u64 << 32;
 
+/// VirtIO MSI-X vector sentinel meaning "no interrupt vector assigned" (VirtIO 1.2 4.1.4.3).
+pub const VIRTIO_MSI_NO_VECTOR: u16 = 0xFFFF;
+
 /// Device status bits (VirtIO 1.2 Section 2.1).
 pub mod status {
     /// Guest OS has found the device and recognized it as a valid VirtIO device.
@@ -38,10 +41,12 @@ mod common_reg {
     pub const DEVICE_FEATURE: usize = 0x04;
     pub const DRIVER_FEATURE_SELECT: usize = 0x08;
     pub const DRIVER_FEATURE: usize = 0x0C;
+    pub const CONFIG_MSIX_VECTOR: usize = 0x10;
     pub const NUM_QUEUES: usize = 0x12;
     pub const DEVICE_STATUS: usize = 0x14;
     pub const QUEUE_SELECT: usize = 0x16;
     pub const QUEUE_SIZE: usize = 0x18;
+    pub const QUEUE_MSIX_VECTOR: usize = 0x1A;
     pub const QUEUE_ENABLE: usize = 0x1C;
     pub const QUEUE_NOTIFY_OFF: usize = 0x1E;
     pub const QUEUE_DESC_LO: usize = 0x20;
@@ -73,6 +78,8 @@ pub enum VirtioError {
     IoError(u8),
     /// Invalid buffer length or alignment for the requested device operation.
     InvalidRequest,
+    /// Device rejected an MSI-X vector assignment (`readback == VIRTIO_MSI_NO_VECTOR`).
+    MsixRejected,
 }
 
 /// Resolved MMIO windows for a VirtIO 1.x modern PCI device.
@@ -283,6 +290,17 @@ impl VirtioPciTransport {
         Ok(negotiated)
     }
 
+    /// Assigns `vector` (or [`VIRTIO_MSI_NO_VECTOR`]) as the device's
+    /// configuration-change MSI-X table entry and verifies the readback.
+    pub fn set_config_msix_vector(&self, vector: u16) -> Result<(), VirtioError> {
+        self.common_write_u16(common_reg::CONFIG_MSIX_VECTOR, vector);
+        let readback = self.common_read_u16(common_reg::CONFIG_MSIX_VECTOR);
+        if vector != VIRTIO_MSI_NO_VECTOR && readback == VIRTIO_MSI_NO_VECTOR {
+            return Err(VirtioError::MsixRejected);
+        }
+        Ok(())
+    }
+
     /// Selects `queue_idx`, returns its negotiated queue size (`<= max_size`),
     /// programs its physical ring addresses, enables the queue, and returns its
     /// doorbell MMIO virtual address.
@@ -294,6 +312,23 @@ impl VirtioPciTransport {
         avail_phys: PhysAddr,
         used_phys: PhysAddr,
     ) -> Result<(u16, usize), VirtioError> {
+        self.setup_queue_with_msix(queue_idx, max_size, desc_phys, avail_phys, used_phys, None)
+    }
+
+    /// Like [`Self::setup_queue`], additionally programming `QUEUE_MSIX_VECTOR`
+    /// to `msix_entry` (when `Some`) before asserting `QUEUE_ENABLE`.
+    ///
+    /// PCIe MSI-X must already be enabled on the PCI function before passing
+    /// `Some(entry)` (VirtIO 1.2 Section 4.1.5.1.3).
+    pub fn setup_queue_with_msix(
+        &self,
+        queue_idx: u16,
+        max_size: u16,
+        desc_phys: PhysAddr,
+        avail_phys: PhysAddr,
+        used_phys: PhysAddr,
+        msix_entry: Option<u16>,
+    ) -> Result<(u16, usize), VirtioError> {
         self.common_write_u16(common_reg::QUEUE_SELECT, queue_idx);
         let dev_size = self.common_read_u16(common_reg::QUEUE_SIZE);
         if dev_size == 0 {
@@ -301,6 +336,16 @@ impl VirtioPciTransport {
         }
         let chosen = dev_size.min(max_size);
         self.common_write_u16(common_reg::QUEUE_SIZE, chosen);
+
+        if let Some(entry) = msix_entry {
+            self.common_write_u16(common_reg::QUEUE_MSIX_VECTOR, entry);
+            let readback = self.common_read_u16(common_reg::QUEUE_MSIX_VECTOR);
+            if readback == VIRTIO_MSI_NO_VECTOR {
+                return Err(VirtioError::MsixRejected);
+            }
+        } else {
+            self.common_write_u16(common_reg::QUEUE_MSIX_VECTOR, VIRTIO_MSI_NO_VECTOR);
+        }
 
         let desc = desc_phys.as_u64();
         let avail = avail_phys.as_u64();
