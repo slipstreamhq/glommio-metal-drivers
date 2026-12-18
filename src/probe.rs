@@ -1,0 +1,564 @@
+//! High-level PCIe device auto-discovery, MMIO BAR collection, and unified
+//! pipelined block storage ([`MetalBlockDevice`]) for bare-metal Glommio
+//! unikernels.
+//!
+//! Eliminates repetitive per-app PCIe scanning boilerplate while preserving
+//! strict safety defaults:
+//!
+//! - [`collect_pci_mmio_ranges`] gathers every 32/64-bit PCIe memory BAR from
+//!   enumerated devices so hardened W^X page tables map them uncacheable before
+//!   `CR3` switches.
+//! - [`MetalDevices::probe`] runs priority-ordered hardware selection:
+//!   1. NIC: prefers AWS Nitro [`EnaDevice`] over [`VirtioNet`], configuring
+//!      optional PCIe MSI-X interrupts.
+//!   2. Entropy: mixes hardware randomness from [`VirtioRng`] (when present)
+//!      plus the discovered NIC MAC address into `rng_entropy`.
+//!   3. Block storage: prefers PCIe [`NvmeController`] over [`VirtioBlk`] and
+//!      defaults `max_block_bytes` to `32 MiB` so OS/UEFI boot volumes (64 MiB+
+//!      or AWS EBS root disks) are never accidentally claimed as scratch/WAL
+//!      storage.
+
+use alloc::{format, string::String, vec::Vec};
+use core::{
+    error::Error,
+    fmt,
+    ptr::{self, NonNull},
+};
+
+use glommio_metal_hal::{
+    addr::{DirectMapOffset, PAGE_SIZE_4K, PhysAddr},
+    slab::PageProvider,
+};
+
+#[cfg(feature = "smoltcp")]
+use crate::{ena::EnaDevice, net_smoltcp::MetalNetSmoltcp, virtio::net::VirtioNet};
+use crate::{
+    ena::EnaTxPlacement,
+    nvme::{NvmeController, NvmeError, NvmeIoQueue, NvmeNamespaceInfo},
+    pci::{MsixRoute, PciBar, PciConfigAccess, PciDeviceInfo},
+    virtio::{VirtioError, blk::VirtioBlk, rng::VirtioRng},
+};
+
+/// Default upper capacity cap (`32 MiB`) for automatic scratch/WAL block
+/// claiming so larger UEFI boot disks and EBS root volumes stay untouched.
+pub const DEFAULT_MAX_SCRATCH_BLOCK_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Default number of 4 KiB DMA ring pages reserved for pipelined NVMe page I/O.
+pub const DEFAULT_NVME_DMA_PAGES: usize = 4;
+
+/// Collects every non-zero 32-bit and 64-bit memory-mapped PCIe BAR `(base, size)`
+/// from `devices`.
+///
+/// Pass the returned slice directly to
+/// `glommio_metal_runtime::boot::MetalEarlyBoot::harden_and_boot_smp` before
+/// activating hardened W^X page tables.
+pub fn collect_pci_mmio_ranges(devices: &[PciDeviceInfo]) -> Vec<(PhysAddr, u64)> {
+    let mut ranges = Vec::with_capacity(devices.len() * 2);
+    for dev in devices {
+        for bar in dev.bars.iter().flatten() {
+            if let PciBar::Memory { base, size, .. } = *bar
+                && size > 0
+            {
+                ranges.push((base, size));
+            }
+        }
+    }
+    ranges
+}
+
+/// Error returned by [`MetalBlockDevice`] operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetalBlockError {
+    /// Underlying PCIe NVMe driver error.
+    Nvme(NvmeError),
+    /// Underlying VirtIO block driver error.
+    Virtio(VirtioError),
+    /// Requested page index exceeds volume capacity.
+    OutOfBounds,
+    /// Caller-supplied write payload exceeds one 4 KiB page (`4096` bytes).
+    InvalidSize,
+}
+
+impl fmt::Display for MetalBlockError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Nvme(e) => write!(f, "NVMe block error: {e:?}"),
+            Self::Virtio(e) => write!(f, "VirtIO block error: {e:?}"),
+            Self::OutOfBounds => f.write_str("block page index out of bounds"),
+            Self::InvalidSize => f.write_str("page write payload exceeds 4096 bytes"),
+        }
+    }
+}
+
+impl Error for MetalBlockError {}
+
+impl From<NvmeError> for MetalBlockError {
+    fn from(e: NvmeError) -> Self {
+        Self::Nvme(e)
+    }
+}
+
+impl From<VirtioError> for MetalBlockError {
+    fn from(e: VirtioError) -> Self {
+        Self::Virtio(e)
+    }
+}
+
+/// Unified 4 KiB page-oriented bare-metal block device over either a pipelined
+/// PCIe [`NvmeIoQueue`] (zero-copy DMA `WRITE + FLUSH` in one doorbell ring) or
+/// a [`VirtioBlk`] fallback.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum MetalBlockDevice {
+    /// Pipelined PCIe NVMe namespace backed by a pre-allocated 4 KiB DMA ring.
+    Nvme {
+        /// Primary NVMe I/O queue pair.
+        queue: NvmeIoQueue,
+        /// Namespace geometry.
+        namespace: NvmeNamespaceInfo,
+        /// Base virtual address of `dma_pages` contiguous 4 KiB DMA pages.
+        dma_virt: NonNull<u8>,
+        /// Base physical address of `dma_pages` contiguous 4 KiB DMA pages.
+        dma_phys: PhysAddr,
+        /// Number of 4 KiB pages in the DMA ring.
+        dma_pages: usize,
+        /// Round-robin next DMA page slot.
+        dma_slot: usize,
+        /// Total I/O queues created on the NVMe controller.
+        queue_count: usize,
+        /// Human-readable hardware description.
+        label: String,
+    },
+    /// VirtIO 1.x block device fallback.
+    Virtio {
+        /// Initialized VirtIO block driver.
+        blk: VirtioBlk,
+        /// Human-readable hardware description.
+        label: String,
+    },
+}
+
+impl MetalBlockDevice {
+    /// Total capacity of the block volume in bytes.
+    #[inline]
+    pub const fn capacity_bytes(&self) -> u64 {
+        match self {
+            Self::Nvme { namespace, .. } => namespace.capacity_bytes(),
+            Self::Virtio { blk, .. } => blk.capacity_bytes(),
+        }
+    }
+
+    /// Total number of complete 4 KiB pages addressable on this volume.
+    #[inline]
+    pub const fn page_count(&self) -> u64 {
+        self.capacity_bytes() / PAGE_SIZE_4K
+    }
+
+    /// Native logical block size in bytes (`512` or `4096`).
+    #[inline]
+    pub const fn block_size(&self) -> usize {
+        match self {
+            Self::Nvme { namespace, .. } => namespace.lba_size,
+            Self::Virtio { .. } => crate::virtio::blk::SECTOR_SIZE,
+        }
+    }
+
+    /// Human-readable hardware label (for example `"PCIe NVMe (GLOMMIO-WAL-0, 4q, QD=63, 4 MiB WAL)"`).
+    #[inline]
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Nvme { label, .. } | Self::Virtio { label, .. } => label,
+        }
+    }
+
+    /// Returns `true` if backed by PCIe NVMe.
+    #[inline]
+    pub const fn is_nvme(&self) -> bool {
+        matches!(self, Self::Nvme { .. })
+    }
+
+    /// Returns the total NVMe queue count if backed by NVMe.
+    #[inline]
+    pub const fn nvme_queue_count(&self) -> Option<usize> {
+        match self {
+            Self::Nvme { queue_count, .. } => Some(*queue_count),
+            Self::Virtio { .. } => None,
+        }
+    }
+
+    /// Returns the NVMe queue's maximum in-flight depth if backed by NVMe.
+    #[inline]
+    pub const fn nvme_max_queue_depth(&self) -> Option<u16> {
+        match self {
+            Self::Nvme { queue, .. } => Some(queue.max_queue_depth()),
+            Self::Virtio { .. } => None,
+        }
+    }
+
+    /// Writes `data` (at most `4096` bytes, zero-padded to a full 4 KiB page)
+    /// to 4 KiB page `page_index` and durably flushes the device.
+    ///
+    /// On NVMe, this pipelines `WRITE + FLUSH` in a single submission-queue
+    /// doorbell write over a pre-allocated zero-copy DMA page.
+    pub fn write_page_and_flush(
+        &mut self,
+        page_index: u64,
+        data: &[u8],
+    ) -> Result<(), MetalBlockError> {
+        let page_bytes = PAGE_SIZE_4K as usize;
+        if data.len() > page_bytes {
+            return Err(MetalBlockError::InvalidSize);
+        }
+        if page_index >= self.page_count() {
+            return Err(MetalBlockError::OutOfBounds);
+        }
+
+        match self {
+            Self::Nvme {
+                queue,
+                namespace,
+                dma_virt,
+                dma_phys,
+                dma_pages,
+                dma_slot,
+                ..
+            } => {
+                let lbas_per_page = (page_bytes / namespace.lba_size) as u64;
+                let start_lba = page_index
+                    .checked_mul(lbas_per_page)
+                    .ok_or(MetalBlockError::OutOfBounds)?;
+                if start_lba
+                    .checked_add(lbas_per_page)
+                    .is_none_or(|end| end > namespace.lba_count)
+                {
+                    return Err(MetalBlockError::OutOfBounds);
+                }
+
+                let slot = *dma_slot % (*dma_pages).max(1);
+                *dma_slot = (*dma_slot + 1) % (*dma_pages).max(1);
+                let off = slot * page_bytes;
+                // SAFETY: Exclusive 4 KiB DMA page slot inside `dma_virt`.
+                unsafe {
+                    let dst = dma_virt.as_ptr().add(off);
+                    ptr::write_bytes(dst, 0, page_bytes);
+                    ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+                }
+                let slot_phys = PhysAddr::new(dma_phys.as_u64() + off as u64);
+
+                queue.enqueue_write_page_dma(start_lba, slot_phys, lbas_per_page as u16)?;
+                queue.enqueue_flush()?;
+                let _ = queue.drain_all()?;
+                Ok(())
+            }
+            Self::Virtio { blk, .. } => {
+                let start_sector = page_index
+                    .checked_mul(8)
+                    .ok_or(MetalBlockError::OutOfBounds)?;
+                let mut page = [0u8; 4096];
+                page[..data.len()].copy_from_slice(data);
+                blk.write_sectors(start_sector, &page)?;
+                let _ = blk.flush();
+                Ok(())
+            }
+        }
+    }
+
+    /// Reads 4 KiB page `page_index` into `out`.
+    pub fn read_page(
+        &mut self,
+        page_index: u64,
+        out: &mut [u8; 4096],
+    ) -> Result<(), MetalBlockError> {
+        let page_bytes = PAGE_SIZE_4K as usize;
+        if page_index >= self.page_count() {
+            return Err(MetalBlockError::OutOfBounds);
+        }
+
+        match self {
+            Self::Nvme {
+                queue,
+                namespace,
+                dma_virt,
+                dma_phys,
+                dma_pages,
+                dma_slot,
+                ..
+            } => {
+                let lbas_per_page = (page_bytes / namespace.lba_size) as u64;
+                let start_lba = page_index
+                    .checked_mul(lbas_per_page)
+                    .ok_or(MetalBlockError::OutOfBounds)?;
+                if start_lba
+                    .checked_add(lbas_per_page)
+                    .is_none_or(|end| end > namespace.lba_count)
+                {
+                    return Err(MetalBlockError::OutOfBounds);
+                }
+
+                let slot = *dma_slot % (*dma_pages).max(1);
+                *dma_slot = (*dma_slot + 1) % (*dma_pages).max(1);
+                let off = slot * page_bytes;
+                let slot_phys = PhysAddr::new(dma_phys.as_u64() + off as u64);
+                queue.read_page_dma(start_lba, slot_phys, lbas_per_page as u16)?;
+                // SAFETY: Controller wrote `page_bytes` into our exclusive DMA page slot.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        dma_virt.as_ptr().add(off),
+                        out.as_mut_ptr(),
+                        page_bytes,
+                    );
+                }
+                Ok(())
+            }
+            Self::Virtio { blk, .. } => {
+                let start_sector = page_index
+                    .checked_mul(8)
+                    .ok_or(MetalBlockError::OutOfBounds)?;
+                blk.read_sectors(start_sector, out)?;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Configuration for [`MetalDevices::probe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeConfig {
+    /// Optional PCIe MSI-X route wired to the discovered NIC's RX queue.
+    pub net_msix: Option<MsixRoute>,
+    /// Desired per-core NVMe I/O queue count (clamped to `>= 1`).
+    pub nvme_queues: u16,
+    /// Minimum block volume capacity (bytes) eligible for claiming. Defaults to `4096`.
+    pub min_block_bytes: u64,
+    /// Optional maximum block volume capacity (bytes) eligible for claiming.
+    /// Defaults to `Some(32 MiB)` so OS/UEFI boot disks (64 MiB+ / EBS root)
+    /// are never accidentally overwritten as scratch/WAL disks.
+    pub max_block_bytes: Option<u64>,
+    /// Number of 4 KiB DMA pages reserved for NVMe page I/O. Defaults to `4`.
+    pub nvme_dma_pages: usize,
+    /// Initial entropy seed mixed with VirtIO-RNG and NIC MAC (for example `boot_tsc`).
+    pub initial_seed: u64,
+}
+
+impl Default for ProbeConfig {
+    fn default() -> Self {
+        Self {
+            net_msix: None,
+            nvme_queues: 1,
+            min_block_bytes: PAGE_SIZE_4K,
+            max_block_bytes: Some(DEFAULT_MAX_SCRATCH_BLOCK_BYTES),
+            nvme_dma_pages: DEFAULT_NVME_DMA_PAGES,
+            initial_seed: 0x474C_4F4D_4D49_4F31,
+        }
+    }
+}
+
+impl ProbeConfig {
+    /// Configures the optional MSI-X route for the discovered NIC.
+    #[inline]
+    pub const fn with_net_msix(mut self, route: MsixRoute) -> Self {
+        self.net_msix = Some(route);
+        self
+    }
+
+    /// Sets the desired number of NVMe I/O queues (typically `online_cores`).
+    #[inline]
+    pub const fn with_nvme_queues(mut self, queues: u16) -> Self {
+        self.nvme_queues = if queues == 0 { 1 } else { queues };
+        self
+    }
+
+    /// Sets the maximum capacity (bytes) eligible for automatic block claiming.
+    #[inline]
+    pub const fn with_max_block_bytes(mut self, max_bytes: Option<u64>) -> Self {
+        self.max_block_bytes = max_bytes;
+        self
+    }
+
+    /// Sets the initial entropy seed mixed with VirtIO-RNG and MAC address.
+    #[inline]
+    pub const fn with_initial_seed(mut self, seed: u64) -> Self {
+        self.initial_seed = seed;
+        self
+    }
+
+    #[inline]
+    fn accepts_block_capacity(&self, bytes: u64) -> bool {
+        bytes >= self.min_block_bytes && self.max_block_bytes.is_none_or(|max| bytes <= max)
+    }
+}
+
+/// Discovered and initialized bare-metal PCIe devices returned by
+/// [`MetalDevices::probe`].
+#[derive(Debug)]
+pub struct MetalDevices {
+    /// Auto-selected NIC (AWS ENA preferred over VirtIO-Net).
+    #[cfg(feature = "smoltcp")]
+    pub nic: Option<MetalNetSmoltcp>,
+    /// Auto-selected scratch/WAL block volume (PCIe NVMe preferred over VirtIO-Blk).
+    pub block: Option<MetalBlockDevice>,
+    /// Additional lock-free NVMe I/O queues created beyond the primary queue in `block`.
+    pub extra_nvme_queues: Vec<NvmeIoQueue>,
+    /// Combined entropy seed derived from `initial_seed`, optional VirtIO-RNG,
+    /// and the discovered NIC's MAC address.
+    pub rng_entropy: u64,
+    /// `true` if hardware entropy was mixed in from a `VirtioRng` device.
+    pub rng_hardware_seeded: bool,
+    /// AWS ENA TX placement mode (`LlqBar2` or `HostMemory`) if an ENA NIC was claimed.
+    pub ena_tx_placement: Option<EnaTxPlacement>,
+}
+
+impl MetalDevices {
+    /// Priority-ordered PCIe probe initializing:
+    ///
+    /// 1. Network: AWS Nitro [`EnaDevice`] first, falling back to [`VirtioNet`],
+    ///    with optional MSI-X routing (`cfg.net_msix`).
+    /// 2. Entropy: [`VirtioRng`] hardware bytes mixed into `rng_entropy`.
+    /// 3. Storage: PCIe [`NvmeController`] first, falling back to [`VirtioBlk`],
+    ///    claiming only volumes matching `cfg.min_block_bytes..=cfg.max_block_bytes`.
+    ///
+    /// # Safety
+    ///
+    /// Every enumerated PCIe device's memory BARs must be mapped readable and
+    /// writable as uncacheable MMIO via `direct_map` (for example after
+    /// passing [`collect_pci_mmio_ranges`] to hardened page-table setup), and
+    /// if `cfg.net_msix` is `Some`, a valid IDT handler must be installed for
+    /// its CPU vector.
+    pub unsafe fn probe<A: PciConfigAccess, P: PageProvider>(
+        access: &A,
+        devices: &[PciDeviceInfo],
+        direct_map: DirectMapOffset,
+        pages: &mut P,
+        cfg: ProbeConfig,
+    ) -> Self {
+        let mut rng_entropy = cfg.initial_seed ^ 0x474C_4F4D_4D49_4F31;
+        let mut rng_hardware_seeded = false;
+        let mut ena_tx_placement = None;
+
+        // Pass 1: Hardware RNG entropy (if present).
+        for dev in devices {
+            if VirtioRng::matches(dev) {
+                // SAFETY: Caller guarantees mapped MMIO BARs.
+                if let Ok(mut rng) = unsafe { VirtioRng::init(access, dev, direct_map, pages) } {
+                    let mut bytes = [0u8; 8];
+                    if rng.fill_bytes(&mut bytes).is_ok() {
+                        rng_entropy ^= u64::from_le_bytes(bytes);
+                        rng_hardware_seeded = true;
+                    }
+                }
+            }
+        }
+
+        // Pass 2: Network interface (prefer AWS ENA over VirtIO-Net).
+        #[cfg(feature = "smoltcp")]
+        let mut nic: Option<MetalNetSmoltcp> = None;
+        #[cfg(feature = "smoltcp")]
+        {
+            for dev in devices {
+                if EnaDevice::matches(dev) && nic.is_none() {
+                    // SAFETY: Caller guarantees mapped MMIO BARs and valid MSI-X vector.
+                    if let Ok(ena) = unsafe {
+                        EnaDevice::init_with_msix(access, dev, direct_map, pages, cfg.net_msix)
+                    } {
+                        ena_tx_placement = Some(ena.tx_placement());
+                        let mac = ena.mac_address();
+                        rng_entropy ^= u64::from_le_bytes([
+                            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0x5A, 0xA5,
+                        ]);
+                        nic = Some(MetalNetSmoltcp::Ena(ena));
+                    }
+                }
+            }
+            if nic.is_none() {
+                for dev in devices {
+                    if VirtioNet::matches(dev) && nic.is_none() {
+                        // SAFETY: Caller guarantees mapped MMIO BARs and valid MSI-X vector.
+                        if let Ok(vnet) = unsafe {
+                            VirtioNet::init_with_msix(access, dev, direct_map, pages, cfg.net_msix)
+                        } {
+                            let mac = vnet.mac_address();
+                            rng_entropy ^= u64::from_le_bytes([
+                                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0x5A, 0xA5,
+                            ]);
+                            nic = Some(MetalNetSmoltcp::Virtio(vnet));
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "smoltcp"))]
+        let _ = (&mut ena_tx_placement, &cfg.net_msix);
+
+        // Pass 3: Block storage (prefer PCIe NVMe over VirtIO-Blk, respecting capacity filter).
+        let mut block: Option<MetalBlockDevice> = None;
+        let mut extra_nvme_queues: Vec<NvmeIoQueue> = Vec::new();
+        let desired_queues = cfg.nvme_queues.max(1);
+        let dma_pages = cfg.nvme_dma_pages.max(1);
+
+        for dev in devices {
+            if NvmeController::matches(dev) && block.is_none() {
+                // SAFETY: Caller guarantees mapped MMIO BAR 0.
+                if let Ok(mut ctrl) =
+                    unsafe { NvmeController::init(access, dev, direct_map, pages, desired_queues) }
+                {
+                    let ns = ctrl.namespace();
+                    let lba_ok =
+                        ns.lba_size > 0 && (PAGE_SIZE_4K as usize).is_multiple_of(ns.lba_size);
+                    if lba_ok && cfg.accepts_block_capacity(ns.capacity_bytes()) {
+                        let mut qs = ctrl.take_io_queues();
+                        let queue_count = qs.len();
+                        if let Some(primary) = qs.pop()
+                            && let Some((dma_virt, dma_phys)) = pages.alloc_pages(dma_pages)
+                        {
+                            let label = format!(
+                                "PCIe NVMe ({}, {}q, QD={}, {} MiB WAL)",
+                                ctrl.serial_str(),
+                                queue_count,
+                                primary.max_queue_depth(),
+                                (ns.capacity_bytes() / (1024 * 1024)).max(1)
+                            );
+                            extra_nvme_queues = qs;
+                            block = Some(MetalBlockDevice::Nvme {
+                                queue: primary,
+                                namespace: ns,
+                                dma_virt,
+                                dma_phys,
+                                dma_pages,
+                                dma_slot: 0,
+                                queue_count,
+                                label,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if block.is_none() {
+            for dev in devices {
+                if VirtioBlk::matches(dev) && block.is_none() {
+                    // SAFETY: Caller guarantees mapped MMIO BARs.
+                    if let Ok(blk) = unsafe { VirtioBlk::init(access, dev, direct_map, pages) }
+                        && cfg.accepts_block_capacity(blk.capacity_bytes())
+                    {
+                        let label = format!(
+                            "virtio-blk ({} MiB WAL)",
+                            (blk.capacity_bytes() / (1024 * 1024)).max(1)
+                        );
+                        block = Some(MetalBlockDevice::Virtio { blk, label });
+                    }
+                }
+            }
+        }
+
+        Self {
+            #[cfg(feature = "smoltcp")]
+            nic,
+            block,
+            extra_nvme_queues,
+            rng_entropy,
+            rng_hardware_seeded,
+            ena_tx_placement,
+        }
+    }
+}

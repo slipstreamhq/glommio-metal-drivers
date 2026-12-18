@@ -12,7 +12,14 @@ categories = ["no-std", "hardware-support", "network-programming"]
 [features]
 default = ["smoltcp"]
 smoltcp = ["dep:smoltcp"]
+metal-net = [
+    "smoltcp",
+    "smoltcp/proto-dhcpv4",
+    "smoltcp/socket-dhcpv4",
+    "dep:glommio-metal-runtime",
+]
 
 [dependencies]
 glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "c1ded1a", default-features = false, features = ["alloc"] }
+glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "635dafc", default-features = false, optional = true }
 smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp"], optional = true }

@@ -637,3 +637,113 @@ fn nvme_pipelined_qd32_out_of_order_completions_wraparound_and_queue_full() {
         "64th in-flight command must return QueueFull"
     );
 }
+
+#[test]
+fn probe_collect_mmio_ranges_and_block_device_bounds() {
+    use core::ptr::NonNull;
+    use glommio_metal_hal::addr::{PAGE_SIZE_4K, PhysAddr};
+
+    use crate::{
+        MetalBlockDevice, MetalBlockError, NVME_QUEUE_DEPTH, NvmeCqe, NvmeIoQueue,
+        NvmeNamespaceInfo, NvmeSqe, PciAddress, PciBar, PciDeviceInfo, ProbeConfig,
+        collect_pci_mmio_ranges,
+    };
+
+    let mut d0 = PciDeviceInfo {
+        addr: PciAddress::new(0, 0, 1, 0),
+        vendor_id: 0x1AF4,
+        device_id: 0x1041,
+        class_code: 0x02,
+        subclass: 0x00,
+        prog_if: 0x00,
+        revision_id: 1,
+        header_type: 0,
+        bars: [None; 6],
+    };
+    d0.bars[0] = Some(PciBar::Io {
+        port: 0xC000,
+        size: 64,
+    });
+    d0.bars[1] = Some(PciBar::Memory {
+        base: PhysAddr::new(0xFE00_0000),
+        size: 0x4000,
+        is_64bit: false,
+        prefetchable: false,
+    });
+    d0.bars[4] = Some(PciBar::Memory {
+        base: PhysAddr::new(0x3800_0000_0000),
+        size: 0x20_0000,
+        is_64bit: true,
+        prefetchable: true,
+    });
+    let mmio = collect_pci_mmio_ranges(&[d0]);
+    assert_eq!(
+        mmio,
+        vec![
+            (PhysAddr::new(0xFE00_0000), 0x4000),
+            (PhysAddr::new(0x3800_0000_0000), 0x20_0000),
+        ]
+    );
+
+    let cfg = ProbeConfig::default();
+    assert_eq!(cfg.max_block_bytes, Some(32 * 1024 * 1024));
+
+    // Verify MetalBlockDevice::Nvme bounds and oversized payload rejection without touching hardware.
+    let mut sq_mem = vec![NvmeSqe::new(0, 0); usize::from(NVME_QUEUE_DEPTH)];
+    let mut cq_mem = vec![
+        NvmeCqe {
+            dw0: 0,
+            dw1: 0,
+            sq_head: 0,
+            sq_id: 0,
+            cid: 0,
+            status: 0,
+        };
+        usize::from(NVME_QUEUE_DEPTH)
+    ];
+    let mut doorbells = [0u32; 4];
+    let mut bounce = vec![0u8; PAGE_SIZE_4K as usize];
+    let mut dma_ring = vec![0u8; 4 * (PAGE_SIZE_4K as usize)];
+    let ns = NvmeNamespaceInfo {
+        nsid: 1,
+        lba_count: 16, // 2 pages of 4 KiB
+        lba_size: 512,
+    };
+    let q = unsafe {
+        NvmeIoQueue::from_raw_for_test(
+            1,
+            NVME_QUEUE_DEPTH,
+            NonNull::new(sq_mem.as_mut_ptr()).unwrap(),
+            NonNull::new(cq_mem.as_mut_ptr()).unwrap(),
+            doorbells.as_mut_ptr().expose_provenance(),
+            doorbells.as_mut_ptr().add(1).expose_provenance(),
+            ns,
+            NonNull::new(bounce.as_mut_ptr()).unwrap(),
+        )
+    };
+    let mut dev = MetalBlockDevice::Nvme {
+        queue: q,
+        namespace: ns,
+        dma_virt: NonNull::new(dma_ring.as_mut_ptr()).unwrap(),
+        dma_phys: PhysAddr::new(0x40_0000),
+        dma_pages: 4,
+        dma_slot: 0,
+        queue_count: 4,
+        label: alloc::string::String::from("test-nvme"),
+    };
+    assert_eq!(dev.page_count(), 2);
+    assert_eq!(dev.capacity_bytes(), 8192);
+    assert_eq!(
+        dev.write_page_and_flush(0, &[0u8; 4097]),
+        Err(MetalBlockError::InvalidSize)
+    );
+    assert_eq!(
+        dev.write_page_and_flush(2, &[1u8; 16]),
+        Err(MetalBlockError::OutOfBounds)
+    );
+    let mut out = [0u8; 4096];
+    assert_eq!(
+        dev.read_page(2, &mut out),
+        Err(MetalBlockError::OutOfBounds)
+    );
+}

@@ -16,8 +16,11 @@ extern crate std;
 pub mod ena;
 #[cfg(feature = "smoltcp")]
 pub mod net_smoltcp;
+#[cfg(feature = "metal-net")]
+pub mod net_stack;
 pub mod nvme;
 pub mod pci;
+pub mod probe;
 #[cfg(test)]
 mod tests;
 pub mod virtio;
@@ -26,6 +29,10 @@ pub mod virtio;
 pub use crate::net_smoltcp::{
     EnaRxToken, EnaSmoltcp, EnaTxToken, MetalNetSmoltcp, MetalRxToken, MetalTxToken,
     VirtioNetSmoltcp, VirtioRxToken, VirtioTxToken,
+};
+#[cfg(feature = "metal-net")]
+pub use crate::net_stack::{
+    IpChange, MetalNetStack, NetPollOutcome, NetStackConfig, StaticFallbackIpv4,
 };
 pub use crate::{
     ena::{
@@ -42,6 +49,10 @@ pub use crate::{
         PciDeviceInfo, PciMsixCap, VIRTIO_PCI_VENDOR_ID, VirtioPciCap, VirtioPciCapType,
         configure_msix, enumerate_region, find_msix_cap, find_virtio_caps, x86_lapic_msix_message,
     },
+    probe::{
+        DEFAULT_MAX_SCRATCH_BLOCK_BYTES, DEFAULT_NVME_DMA_PAGES, MetalBlockDevice, MetalBlockError,
+        MetalDevices, ProbeConfig, collect_pci_mmio_ranges,
+    },
     virtio::{
         VIRTIO_F_VERSION_1, VIRTIO_MSI_NO_VECTOR, VirtioError, VirtioPciTransport,
         blk::{SECTOR_SIZE, VirtioBlk},
@@ -54,5 +65,7 @@ pub use crate::{
 };
 
 pub use glommio_metal_hal;
+#[cfg(feature = "metal-net")]
+pub use glommio_metal_runtime;
 #[cfg(feature = "smoltcp")]
 pub use smoltcp;
