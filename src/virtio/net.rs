@@ -25,6 +25,8 @@ pub const VIRTIO_NET_DEVICE_ID_MODERN: u16 = 0x1041;
 /// PCI device ID for transitional VirtIO network device.
 pub const VIRTIO_NET_DEVICE_ID_TRANSITIONAL: u16 = 0x1000;
 
+/// Device handles packets with partial TX L4 checksums (`VIRTIO_NET_HDR_F_NEEDS_CSUM`).
+const VIRTIO_NET_F_CSUM: u64 = 1 << 0;
 /// Device has a given MAC address in its device config bytes `0..6`.
 const VIRTIO_NET_F_MAC: u64 = 1 << 5;
 /// Device provides a control virtqueue (`2 * max_virtqueue_pairs`).
@@ -32,6 +34,7 @@ const VIRTIO_NET_F_CTRL_VQ: u64 = 1 << 17;
 /// Device supports multi-queue RX/TX pairs (`max_virtqueue_pairs` at cfg offset 8).
 const VIRTIO_NET_F_MQ: u64 = 1 << 22;
 
+const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
 const VIRTIO_NET_CTRL_MQ: u8 = 4;
 const VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET: u8 = 0;
 const VIRTIO_NET_OK: u8 = 0;
@@ -44,8 +47,64 @@ pub const MAX_FRAME_LEN: usize = 1536;
 
 /// Per-buffer DMA slot stride (`2048` bytes: fits 12-byte header + full Ethernet frame).
 const SLOT_STRIDE: usize = 2048;
-const RX_SLOTS: usize = 32;
-const TX_SLOTS: usize = 16;
+/// Pre-posted RX DMA buffer slots per queue (matches `MAX_QUEUE_SIZE = 128`).
+const RX_SLOTS: usize = 128;
+/// Pre-allocated TX DMA buffer slots per queue.
+const TX_SLOTS: usize = 64;
+
+/// Populates a 12-byte `VirtioNetHdr` for hardware/hypervisor TX TCP/UDP
+/// checksum offload (`VIRTIO_NET_F_CSUM`) in O(1) time by seeding the L4
+/// checksum field with the uninverted IPv4 pseudo-header sum (VirtIO 1.2 §5.1.6.2).
+///
+/// Returns a zeroed header for non-IPv4, fragmented, or non-TCP/UDP frames.
+pub(crate) fn prepare_virtio_tx_csum_hdr(frame: &mut [u8]) -> [u8; VIRTIO_NET_HDR_LEN] {
+    let mut hdr = [0u8; VIRTIO_NET_HDR_LEN];
+    // Minimum Ethernet (14) + IPv4 (20) header.
+    if frame.len() < 34 || frame[12] != 0x08 || frame[13] != 0x00 {
+        return hdr;
+    }
+    let ver = frame[14] >> 4;
+    let ihl = usize::from(frame[14] & 0x0F) * 4;
+    if ver != 4 || ihl < 20 || 14 + ihl > frame.len() {
+        return hdr;
+    }
+    // Skip fragmented IPv4 packets (MF flag or non-zero fragment offset).
+    let flags_frag = u16::from_be_bytes([frame[20], frame[21]]);
+    if (flags_frag & 0x3FFF) != 0 {
+        return hdr;
+    }
+    let ip_total_len = usize::from(u16::from_be_bytes([frame[16], frame[17]]));
+    if ip_total_len < ihl || 14 + ip_total_len > frame.len() {
+        return hdr;
+    }
+    let csum_start = 14 + ihl;
+    let l4_len = ip_total_len - ihl;
+    let proto = frame[23];
+    let csum_offset: usize = match proto {
+        6 if l4_len >= 20 => 16, // TCP checksum offset
+        17 if l4_len >= 8 => 6,  // UDP checksum offset
+        _ => return hdr,
+    };
+
+    // Uninverted 16-bit one's-complement sum of the 12-byte IPv4 pseudo-header.
+    let mut sum = u32::from(u16::from_be_bytes([frame[26], frame[27]]))
+        + u32::from(u16::from_be_bytes([frame[28], frame[29]]))
+        + u32::from(u16::from_be_bytes([frame[30], frame[31]]))
+        + u32::from(u16::from_be_bytes([frame[32], frame[33]]))
+        + u32::from(proto)
+        + (l4_len as u32);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    let seed = (sum as u16).to_be_bytes();
+    frame[csum_start + csum_offset] = seed[0];
+    frame[csum_start + csum_offset + 1] = seed[1];
+
+    hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+    hdr[6..8].copy_from_slice(&(csum_start as u16).to_le_bytes());
+    hdr[8..10].copy_from_slice(&(csum_offset as u16).to_le_bytes());
+    hdr
+}
 
 /// Disjoint RX ring and pre-posted DMA buffer pool for [`VirtioNet`].
 #[derive(Debug)]
@@ -54,6 +113,10 @@ pub struct VirtioNetRx {
     rx_pool_virt: NonNull<u8>,
     rx_pool_phys: PhysAddr,
     rx_slot_by_desc: [u16; MAX_QUEUE_SIZE as usize],
+    defer_doorbell: bool,
+    doorbell_dirty: bool,
+    doorbell_rings: u64,
+    rx_packets: u64,
 }
 
 // SAFETY: `VirtioNetRx` exclusively owns its virtqueue and RX DMA pool.
@@ -78,11 +141,30 @@ impl VirtioNetRx {
         self.rxq.has_used()
     }
 
+    #[inline]
+    fn notify_or_defer(&mut self) {
+        if self.defer_doorbell {
+            self.doorbell_dirty = true;
+        } else {
+            self.rxq.notify();
+            self.doorbell_rings = self.doorbell_rings.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn flush_doorbell(&mut self) {
+        if self.doorbell_dirty {
+            self.doorbell_dirty = false;
+            self.rxq.notify();
+            self.doorbell_rings = self.doorbell_rings.saturating_add(1);
+        }
+    }
+
     /// Pops one received Ethernet frame directly out of the RX DMA ring with
     /// zero copying and zero heap allocation.
     ///
     /// Dropping the returned [`VirtioRxBuffer`] automatically reposts the DMA
-    /// slot back to hardware and rings the RX doorbell.
+    /// slot back to hardware (and rings or batches the RX doorbell).
     pub fn try_recv_zero_copy(&mut self) -> Option<VirtioRxBuffer<'_>> {
         loop {
             let (head, total_len) = self.rxq.pop_used()?;
@@ -92,6 +174,7 @@ impl VirtioNetRx {
             if total_len > VIRTIO_NET_HDR_LEN {
                 let payload_len =
                     (total_len - VIRTIO_NET_HDR_LEN).min(SLOT_STRIDE - VIRTIO_NET_HDR_LEN);
+                self.rx_packets = self.rx_packets.saturating_add(1);
                 return Some(VirtioRxBuffer {
                     rx: self,
                     slot,
@@ -101,7 +184,7 @@ impl VirtioNetRx {
 
             // Degenerate header-only completion: recycle immediately and check next.
             let _ = self.post_rx_slot(slot);
-            self.rxq.notify();
+            self.notify_or_defer();
         }
     }
 
@@ -117,6 +200,10 @@ impl VirtioNetRx {
             rx_pool_virt,
             rx_pool_phys,
             rx_slot_by_desc: [0; MAX_QUEUE_SIZE as usize],
+            defer_doorbell: false,
+            doorbell_dirty: false,
+            doorbell_rings: 0,
+            rx_packets: 0,
         };
         for slot in 0..slots {
             rx.post_rx_slot(slot).expect("pre-post test RX slot");
@@ -151,7 +238,7 @@ impl VirtioRxBuffer<'_> {
 impl Drop for VirtioRxBuffer<'_> {
     fn drop(&mut self) {
         let _ = self.rx.post_rx_slot(self.slot);
-        self.rx.rxq.notify();
+        self.rx.notify_or_defer();
     }
 }
 
@@ -167,6 +254,11 @@ pub struct VirtioNetTx {
     /// paired `smoltcp` `receive()` `TxToken` is consumed (zero heap alloc).
     tx_drop_scratch: Box<[u8; MAX_FRAME_LEN]>,
     tx_drops: u64,
+    tx_csum_offload: bool,
+    defer_doorbell: bool,
+    doorbell_dirty: bool,
+    doorbell_rings: u64,
+    tx_packets: u64,
 }
 
 // SAFETY: `VirtioNetTx` exclusively owns its virtqueue and TX DMA pool.
@@ -211,9 +303,29 @@ impl VirtioNetTx {
         self.tx_drops
     }
 
+    #[inline]
+    fn notify_or_defer(&mut self) {
+        if self.defer_doorbell {
+            self.doorbell_dirty = true;
+        } else {
+            self.txq.notify();
+            self.doorbell_rings = self.doorbell_rings.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn flush_doorbell(&mut self) {
+        if self.doorbell_dirty {
+            self.doorbell_dirty = false;
+            self.txq.notify();
+            self.doorbell_rings = self.doorbell_rings.saturating_add(1);
+        }
+    }
+
     /// Zero-copy transmit: passes a mutable slice directly inside a free TX DMA
-    /// slot to `f`, prepends a zeroed 12-byte `VirtioNetHdr`, submits the DMA
-    /// descriptor, and rings the TX doorbell.
+    /// slot to `f`, populates the 12-byte `VirtioNetHdr` (including O(1) L4 TX
+    /// checksum offload when `VIRTIO_NET_F_CSUM` was negotiated), submits the
+    /// DMA descriptor, and rings or batches the TX doorbell.
     ///
     /// If the TX ring is momentarily full (possible only when invoked through a
     /// paired `smoltcp` `receive()` token), `f` writes into a pre-allocated
@@ -232,6 +344,7 @@ impl VirtioNetTx {
 
         if let Some(slot) = maybe_slot {
             let off = usize::from(slot) * SLOT_STRIDE;
+            let tx_csum = self.tx_csum_offload;
             let mut guard = TxSlotGuard {
                 free_slots: &mut self.tx_free_slots,
                 slot: Some(slot),
@@ -239,23 +352,33 @@ impl VirtioNetTx {
             // SAFETY: `slot` is exclusively owned in `tx_pool_virt` until pushed to `txq`.
             let result = unsafe {
                 let dst = self.tx_pool_virt.as_ptr().add(off);
-                ptr::write_bytes(dst, 0, VIRTIO_NET_HDR_LEN);
                 let frame_slice = slice::from_raw_parts_mut(dst.add(VIRTIO_NET_HDR_LEN), len);
-                f(frame_slice)
+                let res = f(frame_slice);
+                if tx_csum {
+                    let hdr = prepare_virtio_tx_csum_hdr(frame_slice);
+                    ptr::copy_nonoverlapping(hdr.as_ptr(), dst, VIRTIO_NET_HDR_LEN);
+                } else {
+                    ptr::write_bytes(dst, 0, VIRTIO_NET_HDR_LEN);
+                }
+                res
             };
 
             let phys = PhysAddr::new(self.tx_pool_phys.as_u64() + off as u64);
-            match self.txq.push_chain(&[DescBuf {
+            let pushed = self.txq.push_chain(&[DescBuf {
                 phys,
                 len: (VIRTIO_NET_HDR_LEN + len) as u32,
                 device_writable: false,
-            }]) {
+            }]);
+            match pushed {
                 Ok(head) => {
                     guard.slot = None;
+                    drop(guard);
                     self.tx_slot_by_desc[usize::from(head)] = slot;
-                    self.txq.notify();
+                    self.tx_packets = self.tx_packets.saturating_add(1);
+                    self.notify_or_defer();
                 }
                 Err(_) => {
+                    drop(guard);
                     self.tx_drops = self.tx_drops.saturating_add(1);
                 }
             }
@@ -300,7 +423,8 @@ impl VirtioNetTx {
             }
         };
         self.tx_slot_by_desc[usize::from(head)] = slot;
-        self.txq.notify();
+        self.tx_packets = self.tx_packets.saturating_add(1);
+        self.notify_or_defer();
         Ok(())
     }
 
@@ -323,6 +447,11 @@ impl VirtioNetTx {
             tx_free_slots,
             tx_drop_scratch: Box::new([0u8; MAX_FRAME_LEN]),
             tx_drops: 0,
+            tx_csum_offload: false,
+            defer_doorbell: false,
+            doorbell_dirty: false,
+            doorbell_rings: 0,
+            tx_packets: 0,
         }
     }
 }
@@ -454,11 +583,12 @@ impl VirtioNet {
         // SAFETY: Caller guarantees mapped MMIO BARs.
         let transport = unsafe { VirtioPciTransport::from_pci(access, dev, direct_map)? };
         let req_features = if desired > 1 {
-            VIRTIO_NET_F_MAC | VIRTIO_NET_F_CTRL_VQ | VIRTIO_NET_F_MQ
+            VIRTIO_NET_F_CSUM | VIRTIO_NET_F_MAC | VIRTIO_NET_F_CTRL_VQ | VIRTIO_NET_F_MQ
         } else {
-            VIRTIO_NET_F_MAC
+            VIRTIO_NET_F_CSUM | VIRTIO_NET_F_MAC
         };
         let negotiated = transport.begin_init(req_features)?;
+        let tx_csum_offload = (negotiated & VIRTIO_NET_F_CSUM) != 0;
 
         let mut mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
         if (negotiated & VIRTIO_NET_F_MAC) != 0 {
@@ -536,6 +666,10 @@ impl VirtioNet {
                     rx_pool_virt,
                     rx_pool_phys,
                     rx_slot_by_desc: [0; MAX_QUEUE_SIZE as usize],
+                    defer_doorbell: false,
+                    doorbell_dirty: false,
+                    doorbell_rings: 0,
+                    rx_packets: 0,
                 },
                 tx: VirtioNetTx {
                     txq,
@@ -545,6 +679,11 @@ impl VirtioNet {
                     tx_free_slots,
                     tx_drop_scratch: Box::new([0u8; MAX_FRAME_LEN]),
                     tx_drops: 0,
+                    tx_csum_offload,
+                    defer_doorbell: false,
+                    doorbell_dirty: false,
+                    doorbell_rings: 0,
+                    tx_packets: 0,
                 },
             };
 
@@ -674,6 +813,50 @@ impl VirtioNet {
     #[inline]
     pub const fn tx_drops(&self) -> u64 {
         self.tx.tx_drops()
+    }
+
+    /// Returns `true` if `VIRTIO_NET_F_CSUM` TX checksum offload was negotiated.
+    #[inline]
+    pub const fn tx_csum_offload(&self) -> bool {
+        self.tx.tx_csum_offload
+    }
+
+    /// Total Ethernet frames received on this queue.
+    #[inline]
+    pub const fn rx_packets(&self) -> u64 {
+        self.rx.rx_packets
+    }
+
+    /// Total Ethernet frames transmitted on this queue.
+    #[inline]
+    pub const fn tx_packets(&self) -> u64 {
+        self.tx.tx_packets
+    }
+
+    /// Total RX + TX PCIe MMIO doorbell writes issued on this queue.
+    #[inline]
+    pub const fn doorbell_rings(&self) -> u64 {
+        self.rx
+            .doorbell_rings
+            .saturating_add(self.tx.doorbell_rings)
+    }
+
+    /// Enables SPDK-style RX/TX doorbell coalescing for the duration of a poll
+    /// burst; pair with [`Self::commit_batch`] to issue at most one RX and one
+    /// TX MMIO doorbell write for the entire burst.
+    #[inline]
+    pub fn begin_batch(&mut self) {
+        self.rx.defer_doorbell = true;
+        self.tx.defer_doorbell = true;
+    }
+
+    /// Ends doorbell coalescing and rings any dirty RX/TX doorbells once.
+    #[inline]
+    pub fn commit_batch(&mut self) {
+        self.rx.defer_doorbell = false;
+        self.tx.defer_doorbell = false;
+        self.rx.flush_doorbell();
+        self.tx.flush_doorbell();
     }
 
     /// Reclaims any completed TX DMA buffers back to the free pool.

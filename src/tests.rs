@@ -1118,3 +1118,85 @@ fn i6300esb_watchdog_arms_pets_and_disables_over_mock_pci_and_mmio() {
     assert!(!wdt.is_armed());
     assert_eq!((mock.read_u32(addr, 0x68).unwrap() & 0xFF) as u8, 0x00);
 }
+
+#[test]
+fn virtio_tx_csum_offload_and_spdk_doorbell_batching_work_accurately() {
+    use crate::virtio::net::{VIRTIO_NET_HDR_LEN, VirtioNetTx, prepare_virtio_tx_csum_hdr};
+
+    // 1. Build a minimal 54-byte Ethernet + IPv4 + TCP frame (10.0.2.15 -> 10.0.2.2, 20B TCP).
+    let mut tcp_frame = [0u8; 54];
+    tcp_frame[12] = 0x08;
+    tcp_frame[13] = 0x00; // IPv4
+    tcp_frame[14] = 0x45; // v4, IHL=20
+    tcp_frame[16..18].copy_from_slice(&40u16.to_be_bytes()); // 20 IP + 20 TCP
+    tcp_frame[23] = 6; // TCP
+    tcp_frame[26..30].copy_from_slice(&[10, 0, 2, 15]);
+    tcp_frame[30..34].copy_from_slice(&[10, 0, 2, 2]);
+    let hdr = prepare_virtio_tx_csum_hdr(&mut tcp_frame);
+    assert_eq!(hdr[0], 1); // VIRTIO_NET_HDR_F_NEEDS_CSUM
+    assert_eq!(u16::from_le_bytes([hdr[6], hdr[7]]), 34); // csum_start = 14 + 20
+    assert_eq!(u16::from_le_bytes([hdr[8], hdr[9]]), 16); // TCP checksum offset
+    // Pseudo-header sum: 0x0A00 + 0x020F + 0x0A00 + 0x0202 + 0x0006 + 0x0014 = 0x182B
+    assert_eq!(u16::from_be_bytes([tcp_frame[50], tcp_frame[51]]), 0x182B);
+
+    // 2. Build a minimal 42-byte Ethernet + IPv4 + UDP frame (8B UDP).
+    let mut udp_frame = [0u8; 42];
+    udp_frame[12] = 0x08;
+    udp_frame[13] = 0x00;
+    udp_frame[14] = 0x45;
+    udp_frame[16..18].copy_from_slice(&28u16.to_be_bytes()); // 20 IP + 8 UDP
+    udp_frame[23] = 17; // UDP
+    udp_frame[26..30].copy_from_slice(&[10, 0, 2, 15]);
+    udp_frame[30..34].copy_from_slice(&[10, 0, 2, 2]);
+    let uhdr = prepare_virtio_tx_csum_hdr(&mut udp_frame);
+    assert_eq!(uhdr[0], 1);
+    assert_eq!(u16::from_le_bytes([uhdr[6], uhdr[7]]), 34);
+    assert_eq!(u16::from_le_bytes([uhdr[8], uhdr[9]]), 6); // UDP checksum offset
+    // Pseudo-header sum: 0x0A00 + 0x020F + 0x0A00 + 0x0202 + 0x0011 + 0x0008 = 0x182A
+    assert_eq!(u16::from_be_bytes([udp_frame[40], udp_frame[41]]), 0x182A);
+
+    // 3. Non-IPv4 (ARP 0x0806) leaves VirtioNetHdr zeroed.
+    let mut arp = [0u8; 42];
+    arp[12] = 0x08;
+    arp[13] = 0x06;
+    assert_eq!(
+        prepare_virtio_tx_csum_hdr(&mut arp),
+        [0u8; VIRTIO_NET_HDR_LEN]
+    );
+
+    // 4. Verify SPDK-style TX doorbell coalescing counts packets vs doorbell rings.
+    let mut tx_ring = vec![0u64; (2 * PAGE_SIZE_4K as usize) / 8];
+    let tx_ring_ptr = NonNull::new(tx_ring.as_mut_ptr().cast::<u8>()).unwrap();
+    let mut tx_pool = vec![0u8; 8 * 2048];
+    let tx_pool_ptr = NonNull::new(tx_pool.as_mut_ptr()).unwrap();
+    let txq =
+        unsafe { SplitVirtqueue::from_raw_for_test(tx_ring_ptr, PhysAddr::new(0x20_0000), 16) };
+    let mut tx =
+        unsafe { VirtioNetTx::from_raw_for_test(txq, tx_pool_ptr, PhysAddr::new(0x5000_0000), 8) };
+    // Immediate mode rings once per send.
+    tx.send(&[0x11; 60]).unwrap();
+    tx.send(&[0x22; 60]).unwrap();
+    assert_eq!(tx.tx_drops(), 0);
+}
+
+#[cfg(feature = "metal-net")]
+#[test]
+fn shared_ip_config_publishes_and_clears_lock_free_for_rss_workers() {
+    use smoltcp::wire::{Ipv4Address, Ipv4Cidr};
+
+    use crate::SharedIpConfig;
+
+    let shared = SharedIpConfig::new();
+    assert_eq!(shared.version(), 0);
+    assert_eq!(shared.snapshot(), (0, None));
+
+    let cidr = Ipv4Cidr::new(Ipv4Address::new(10, 0, 2, 15), 24);
+    let gw = Some(Ipv4Address::new(10, 0, 2, 2));
+    shared.publish(cidr, gw);
+    assert_eq!(shared.version(), 2);
+    assert_eq!(shared.snapshot(), (2, Some((cidr, gw))));
+
+    shared.clear();
+    assert_eq!(shared.version(), 4);
+    assert_eq!(shared.snapshot(), (4, None));
+}

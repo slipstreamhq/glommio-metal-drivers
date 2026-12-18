@@ -1,30 +1,157 @@
 //! Reusable, `#![forbid(unsafe_code)]` bare-metal IPv4/DHCPv4 + MSI-X async
-//! reactor network stack ([`MetalNetStack`]) over [`MetalNetSmoltcp`],
-//! [`smoltcp`], and [`glommio_metal_runtime`].
+//! reactor network stack ([`MetalNetStack`]), multi-queue RSS pool
+//! ([`MetalNetPool`], [`SharedIpConfig`]), and zero-copy UDP datagram socket
+//! ([`MetalUdpSocket`]) over [`MetalNetSmoltcp`], [`smoltcp`], and
+//! [`glommio_metal_runtime`].
 //!
 //! Encapsulates:
-//! - `smoltcp::iface::Interface` + `SocketSet` lifecycle
-//! - DHCPv4 lease acquisition, renewal, and optional static IPv4 fallback
+//! - `smoltcp::iface::Interface` + `SocketSet` lifecycle with SPDK-style RX/TX
+//!   doorbell coalescing (`begin_batch` / `commit_batch`)
+//! - Primary DHCPv4 lease acquisition, renewal, and optional static IPv4
+//!   fallback, broadcast lock-free via [`SharedIpConfig`] to secondary per-core
+//!   RSS stacks ([`MetalNetWorkerSpec`])
+//! - First-class zero-copy UDP datagram I/O ([`MetalUdpSocket`]) for gossip,
+//!   DNS, RPC, and bare-metal QUIC transports
 //! - Race-free MSI-X NAPI interrupt arm/disarm and reactor parking via
 //!   [`glommio_metal_runtime::wait_for_device_irq`] (with automatic RAII
 //!   disarm on cancellation and clean poll-mode fallback when MSI-X is absent)
 
 #![forbid(unsafe_code)]
 
-use alloc::vec;
-use core::{fmt, time::Duration};
+use alloc::{sync::Arc, vec, vec::Vec};
+use core::{
+    fmt,
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
+    time::Duration,
+};
 
 use glommio_metal_runtime::{
     device_irq_count, now, sleep, timeout, wait_for_device_irq, yield_now,
 };
 use smoltcp::{
     iface::{Config as IfaceConfig, Interface, PollResult, SocketHandle, SocketSet},
-    socket::dhcpv4::{self, Event as DhcpEvent},
+    socket::{
+        dhcpv4::{self, Event as DhcpEvent},
+        udp::{
+            self, BindError as UdpBindError, PacketBuffer as UdpPacketBuffer,
+            PacketMetadata as UdpPacketMetadata, SendError as UdpSendError,
+        },
+    },
     time::Instant as SmolInstant,
-    wire::{EthernetAddress, IpCidr, Ipv4Address, Ipv4Cidr},
+    wire::{EthernetAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr},
 };
 
-use crate::net_smoltcp::MetalNetSmoltcp;
+use crate::{net_smoltcp::MetalNetSmoltcp, topology::IoTopologyPlan};
+
+/// Default per-datagram buffer budget used by [`MetalUdpSocket::bind`].
+pub const DEFAULT_UDP_DATAGRAM_BYTES: usize = 1536;
+
+/// Lock-free single-writer / multi-reader IPv4 configuration shared between
+/// Core 0's DHCPv4/primary [`MetalNetStack`] and secondary per-core RSS
+/// [`MetalNetStack`] workers in [`MetalNetPool`].
+///
+/// Uses an even/odd seqlock version counter so secondary cores check for lease
+/// updates in a single atomic load (~1 ns) with zero locks and zero allocation.
+#[derive(Debug)]
+pub struct SharedIpConfig {
+    version: AtomicU64,
+    has_ip: AtomicBool,
+    ipv4_be: AtomicU32,
+    prefix_len: AtomicU8,
+    has_gateway: AtomicBool,
+    gateway_be: AtomicU32,
+}
+
+impl Default for SharedIpConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedIpConfig {
+    /// Creates an unconfigured [`SharedIpConfig`].
+    pub const fn new() -> Self {
+        Self {
+            version: AtomicU64::new(0),
+            has_ip: AtomicBool::new(false),
+            ipv4_be: AtomicU32::new(0),
+            prefix_len: AtomicU8::new(0),
+            has_gateway: AtomicBool::new(false),
+            gateway_be: AtomicU32::new(0),
+        }
+    }
+
+    /// Publishes an active IPv4 CIDR and optional default gateway from Core 0.
+    pub fn publish(&self, cidr: Ipv4Cidr, gateway: Option<Ipv4Address>) {
+        // Odd version marks write-in-progress.
+        self.version.fetch_add(1, Ordering::Release);
+        self.ipv4_be.store(
+            u32::from_be_bytes(cidr.address().octets()),
+            Ordering::Relaxed,
+        );
+        self.prefix_len.store(cidr.prefix_len(), Ordering::Relaxed);
+        match gateway {
+            Some(gw) => {
+                self.gateway_be
+                    .store(u32::from_be_bytes(gw.octets()), Ordering::Relaxed);
+                self.has_gateway.store(true, Ordering::Relaxed);
+            }
+            None => {
+                self.has_gateway.store(false, Ordering::Relaxed);
+            }
+        }
+        self.has_ip.store(true, Ordering::Relaxed);
+        // Even version publishes the consistent snapshot.
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Clears the published IPv4 configuration (for example on DHCP deconfigure).
+    pub fn clear(&self) {
+        self.version.fetch_add(1, Ordering::Release);
+        self.has_ip.store(false, Ordering::Relaxed);
+        self.has_gateway.store(false, Ordering::Relaxed);
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Current seqlock version (even when stable).
+    #[inline]
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    /// Reads a consistent `(version, Option<(Ipv4Cidr, Option<Ipv4Address>)>)`
+    /// snapshot without locking.
+    pub fn snapshot(&self) -> (u64, Option<(Ipv4Cidr, Option<Ipv4Address>)>) {
+        loop {
+            let v1 = self.version.load(Ordering::Acquire);
+            if (v1 & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let has_ip = self.has_ip.load(Ordering::Relaxed);
+            let ip_val = if has_ip {
+                let ip =
+                    Ipv4Address::from_octets(self.ipv4_be.load(Ordering::Relaxed).to_be_bytes());
+                let prefix = self.prefix_len.load(Ordering::Relaxed);
+                let gw = if self.has_gateway.load(Ordering::Relaxed) {
+                    Some(Ipv4Address::from_octets(
+                        self.gateway_be.load(Ordering::Relaxed).to_be_bytes(),
+                    ))
+                } else {
+                    None
+                };
+                Some((Ipv4Cidr::new(ip, prefix), gw))
+            } else {
+                None
+            };
+            let v2 = self.version.load(Ordering::Acquire);
+            if v1 == v2 {
+                return (v1, ip_val);
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
 
 /// Optional static IPv4 configuration applied if DHCPv4 does not lease an
 /// address within [`Self::after`].
@@ -82,7 +209,7 @@ impl Default for ConnTimeoutConfig {
 pub struct NetStackConfig {
     /// Entropy seed mixed into `smoltcp`'s TCP ISN and ephemeral port RNG.
     pub random_seed: u64,
-    /// Device IRQ slot (`0..16`) bound to the NIC's MSI-X RX route. Defaults to `0`.
+    /// Device IRQ slot (`0..64`) bound to the NIC's MSI-X RX route. Defaults to `0`.
     pub irq_slot: u8,
     /// Optional static IPv4 fallback if DHCPv4 does not answer in time.
     pub fallback_ipv4: Option<StaticFallbackIpv4>,
@@ -131,7 +258,7 @@ impl NetStackConfig {
 /// IPv4 address transition observed during [`MetalNetStack::poll`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpChange {
-    /// DHCPv4 leased or renewed an IPv4 address.
+    /// DHCPv4 leased or renewed an IPv4 address (or secondary RSS core synced it).
     DhcpConfigured {
         /// Leased IPv4 CIDR.
         cidr: Ipv4Cidr,
@@ -160,6 +287,114 @@ pub struct NetPollOutcome {
     pub ip_change: Option<IpChange>,
 }
 
+/// Zero-copy bare-metal UDP socket registered inside a [`MetalNetStack`]'s
+/// [`SocketSet`], providing pre-allocated datagram rings for gossip, DNS,
+/// low-latency RPC, and future bare-metal QUIC transports.
+#[derive(Debug)]
+pub struct MetalUdpSocket {
+    handle: SocketHandle,
+    local_port: u16,
+    rx_datagrams: u64,
+    tx_datagrams: u64,
+}
+
+impl MetalUdpSocket {
+    /// Allocates fixed RX/TX datagram rings (`rx_slots` / `tx_slots` packets of
+    /// [`DEFAULT_UDP_DATAGRAM_BYTES`] each) and binds UDP `port` on `sockets`.
+    pub fn bind(
+        sockets: &mut SocketSet<'_>,
+        port: u16,
+        rx_slots: usize,
+        tx_slots: usize,
+    ) -> Result<Self, UdpBindError> {
+        let rx_n = rx_slots.max(1);
+        let tx_n = tx_slots.max(1);
+        let rx_buf = UdpPacketBuffer::new(
+            vec![UdpPacketMetadata::EMPTY; rx_n],
+            vec![0u8; rx_n * DEFAULT_UDP_DATAGRAM_BYTES],
+        );
+        let tx_buf = UdpPacketBuffer::new(
+            vec![UdpPacketMetadata::EMPTY; tx_n],
+            vec![0u8; tx_n * DEFAULT_UDP_DATAGRAM_BYTES],
+        );
+        let mut sock = udp::Socket::new(rx_buf, tx_buf);
+        sock.bind(port)?;
+        let handle = sockets.add(sock);
+        Ok(Self {
+            handle,
+            local_port: port,
+            rx_datagrams: 0,
+            tx_datagrams: 0,
+        })
+    }
+
+    /// Underlying `smoltcp` [`SocketHandle`].
+    #[inline]
+    pub const fn handle(&self) -> SocketHandle {
+        self.handle
+    }
+
+    /// Bound local UDP port.
+    #[inline]
+    pub const fn local_port(&self) -> u16 {
+        self.local_port
+    }
+
+    /// Total UDP datagrams received on this socket.
+    #[inline]
+    pub const fn rx_datagrams(&self) -> u64 {
+        self.rx_datagrams
+    }
+
+    /// Total UDP datagrams queued for transmit on this socket.
+    #[inline]
+    pub const fn tx_datagrams(&self) -> u64 {
+        self.tx_datagrams
+    }
+
+    /// Zero-copy receive: invokes `f(payload, remote_endpoint)` directly against
+    /// the socket's pre-allocated RX ring buffer without copying or allocating.
+    pub fn try_recv_in_place<R>(
+        &mut self,
+        sockets: &mut SocketSet<'_>,
+        f: impl FnOnce(&[u8], IpEndpoint) -> R,
+    ) -> Option<R> {
+        let sock = sockets.get_mut::<udp::Socket<'_>>(self.handle);
+        let (data, meta) = sock.recv().ok()?;
+        self.rx_datagrams = self.rx_datagrams.saturating_add(1);
+        Some(f(data, meta.endpoint))
+    }
+
+    /// Enqueues `payload` as a UDP datagram addressed to `dest`.
+    pub fn try_send(
+        &mut self,
+        sockets: &mut SocketSet<'_>,
+        dest: IpEndpoint,
+        payload: &[u8],
+    ) -> Result<(), UdpSendError> {
+        let sock = sockets.get_mut::<udp::Socket<'_>>(self.handle);
+        sock.send_slice(payload, dest)?;
+        self.tx_datagrams = self.tx_datagrams.saturating_add(1);
+        Ok(())
+    }
+
+    /// Zero-copy transmit: passes a mutable `len`-byte slice directly inside the
+    /// UDP socket's TX ring buffer to `f`.
+    pub fn try_send_in_place(
+        &mut self,
+        sockets: &mut SocketSet<'_>,
+        dest: IpEndpoint,
+        len: usize,
+        f: impl FnOnce(&mut [u8]),
+    ) -> Result<(), UdpSendError> {
+        let sock = sockets.get_mut::<udp::Socket<'_>>(self.handle);
+        let buf = sock.send(len, dest)?;
+        f(buf);
+        self.tx_datagrams = self.tx_datagrams.saturating_add(1);
+        Ok(())
+    }
+}
+
 /// RAII guard ensuring NIC RX MSI-X interrupts are always disarmed when
 /// [`MetalNetStack::wait_for_activity`] completes or is cancelled.
 struct DisarmOnDrop<'a>(&'a MetalNetSmoltcp);
@@ -171,12 +406,15 @@ impl Drop for DisarmOnDrop<'_> {
     }
 }
 
-/// Bare-metal async IPv4/DHCPv4 + MSI-X network stack over [`MetalNetSmoltcp`].
+/// Bare-metal async IPv4/DHCPv4 + MSI-X network stack over [`MetalNetSmoltcp`]
+/// with SPDK-style batched RX/TX doorbell coalescing.
 pub struct MetalNetStack<'a> {
     nic: MetalNetSmoltcp,
     iface: Interface,
     sockets: SocketSet<'a>,
-    dhcp_handle: SocketHandle,
+    dhcp_handle: Option<SocketHandle>,
+    shared_ip: Option<Arc<SharedIpConfig>>,
+    observed_ip_version: u64,
     irq_slot: u8,
     fallback_ipv4: Option<StaticFallbackIpv4>,
     poll_fallback_interval: Duration,
@@ -188,6 +426,7 @@ impl fmt::Debug for MetalNetStack<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MetalNetStack")
             .field("driver", &self.nic.driver_name())
+            .field("queue_index", &self.nic.queue_index())
             .field("msix_enabled", &self.nic.msix_enabled())
             .field("irq_slot", &self.irq_slot)
             .field("leased_ip", &self.leased_ip)
@@ -197,20 +436,32 @@ impl fmt::Debug for MetalNetStack<'_> {
 }
 
 impl<'a> MetalNetStack<'a> {
-    /// Wraps `nic` in a `smoltcp` Ethernet/IPv4 interface with an active DHCPv4
-    /// client socket and MSI-X reactor wake integration.
-    pub fn new(mut nic: MetalNetSmoltcp, config: NetStackConfig) -> Self {
+    /// Wraps `nic` in a primary `smoltcp` Ethernet/IPv4 interface with an active
+    /// DHCPv4 client socket and MSI-X reactor wake integration.
+    pub fn new(nic: MetalNetSmoltcp, config: NetStackConfig) -> Self {
+        Self::new_primary_with_shared_ip(nic, config, None)
+    }
+
+    /// Wraps `nic` in a primary `smoltcp` Ethernet/IPv4 interface that publishes
+    /// its DHCPv4/fallback lease into `shared_ip` for secondary RSS worker cores.
+    pub fn new_primary_with_shared_ip(
+        mut nic: MetalNetSmoltcp,
+        config: NetStackConfig,
+        shared_ip: Option<Arc<SharedIpConfig>>,
+    ) -> Self {
         let mac = nic.mac_address();
         let mut iface_cfg = IfaceConfig::new(EthernetAddress(mac).into());
         iface_cfg.random_seed = config.random_seed;
         let iface = Interface::new(iface_cfg, &mut nic, SmolInstant::from_millis(0));
         let mut sockets = SocketSet::new(vec![]);
-        let dhcp_handle = sockets.add(dhcpv4::Socket::new());
+        let dhcp_handle = Some(sockets.add(dhcpv4::Socket::new()));
         Self {
             nic,
             iface,
             sockets,
             dhcp_handle,
+            shared_ip,
+            observed_ip_version: 0,
             irq_slot: config.irq_slot,
             fallback_ipv4: config.fallback_ipv4,
             poll_fallback_interval: config.poll_fallback_interval,
@@ -219,10 +470,48 @@ impl<'a> MetalNetStack<'a> {
         }
     }
 
+    /// Wraps a secondary per-core RSS queue (`queue_index >= 1`) in a lock-free
+    /// `smoltcp` stack that syncs its IPv4 address and gateway atomically from
+    /// Core 0's `shared_ip` without spawning a duplicate DHCPv4 client.
+    pub fn new_secondary(
+        mut nic: MetalNetSmoltcp,
+        irq_slot: u8,
+        random_seed: u64,
+        poll_fallback_interval: Duration,
+        shared_ip: Arc<SharedIpConfig>,
+    ) -> Self {
+        let mac = nic.mac_address();
+        let mut iface_cfg = IfaceConfig::new(EthernetAddress(mac).into());
+        iface_cfg.random_seed = random_seed;
+        let iface = Interface::new(iface_cfg, &mut nic, SmolInstant::from_millis(0));
+        let sockets = SocketSet::new(vec![]);
+        let mut stack = Self {
+            nic,
+            iface,
+            sockets,
+            dhcp_handle: None,
+            shared_ip: Some(shared_ip),
+            observed_ip_version: 0,
+            irq_slot,
+            fallback_ipv4: None,
+            poll_fallback_interval,
+            leased_ip: None,
+            using_fallback: false,
+        };
+        let _ = stack.sync_secondary_ip();
+        stack
+    }
+
     /// Underlying [`MetalNetSmoltcp`] driver.
     #[inline]
     pub const fn nic(&self) -> &MetalNetSmoltcp {
         &self.nic
+    }
+
+    /// 0-based hardware NIC RX/TX queue pair index owned by this stack.
+    #[inline]
+    pub const fn queue_index(&self) -> u16 {
+        self.nic.queue_index()
     }
 
     /// Shared access to the `smoltcp` [`SocketSet`].
@@ -256,6 +545,12 @@ impl<'a> MetalNetStack<'a> {
         self.nic.msix_enabled()
     }
 
+    /// Returns `true` if hardware/hypervisor TX L4 checksum offload is active.
+    #[inline]
+    pub const fn tx_csum_offload(&self) -> bool {
+        self.nic.tx_csum_offload()
+    }
+
     /// Device IRQ slot wired to this NIC's MSI-X RX route.
     #[inline]
     pub const fn irq_slot(&self) -> u8 {
@@ -274,6 +569,25 @@ impl<'a> MetalNetStack<'a> {
         self.nic.tx_drops()
     }
 
+    /// Total Ethernet frames received on this queue.
+    #[inline]
+    pub const fn rx_packets(&self) -> u64 {
+        self.nic.rx_packets()
+    }
+
+    /// Total Ethernet frames transmitted on this queue.
+    #[inline]
+    pub const fn tx_packets(&self) -> u64 {
+        self.nic.tx_packets()
+    }
+
+    /// Total RX + TX PCIe MMIO doorbell writes issued on this queue (coalesced
+    /// per poll/flush burst).
+    #[inline]
+    pub const fn doorbell_rings(&self) -> u64 {
+        self.nic.doorbell_rings()
+    }
+
     /// Currently active IPv4 address (either DHCPv4 lease or static fallback).
     #[inline]
     pub const fn leased_ip(&self) -> Option<Ipv4Cidr> {
@@ -286,62 +600,112 @@ impl<'a> MetalNetStack<'a> {
         self.using_fallback
     }
 
-    /// Polls the NIC, advances `smoltcp`, drives the DHCPv4 client state
-    /// machine, and activates the optional static IPv4 fallback if configured.
+    fn apply_ipv4(&mut self, cidr: Ipv4Cidr, router: Option<Ipv4Address>) {
+        self.iface.update_ip_addrs(|addrs| {
+            addrs.clear();
+            let _ = addrs.push(IpCidr::Ipv4(cidr));
+        });
+        if let Some(gw) = router {
+            let _ = self.iface.routes_mut().add_default_ipv4_route(gw);
+        } else {
+            self.iface.routes_mut().remove_default_ipv4_route();
+        }
+        self.leased_ip = Some(cidr);
+    }
+
+    fn clear_ipv4(&mut self) {
+        self.iface.update_ip_addrs(|addrs| addrs.clear());
+        self.iface.routes_mut().remove_default_ipv4_route();
+        self.leased_ip = None;
+    }
+
+    fn sync_secondary_ip(&mut self) -> Option<IpChange> {
+        let shared = self.shared_ip.as_ref()?;
+        let ver = shared.version();
+        if ver == self.observed_ip_version {
+            return None;
+        }
+        let (snap_ver, maybe_ip) = shared.snapshot();
+        self.observed_ip_version = snap_ver;
+        match maybe_ip {
+            Some((cidr, router)) => {
+                self.apply_ipv4(cidr, router);
+                self.using_fallback = false;
+                Some(IpChange::DhcpConfigured { cidr, router })
+            }
+            None => {
+                self.clear_ipv4();
+                self.using_fallback = false;
+                Some(IpChange::DhcpDeconfigured)
+            }
+        }
+    }
+
+    /// Polls the NIC using SPDK-style RX/TX doorbell coalescing, advances
+    /// `smoltcp`, drives DHCPv4 (on primary Queue 0) or syncs [`SharedIpConfig`]
+    /// (on secondary RSS queues), and activates optional static fallback.
     pub fn poll(&mut self) -> NetPollOutcome {
         let uptime_ms = now().as_nanos() / 1_000_000;
         let ts = SmolInstant::from_millis(uptime_ms as i64);
+
+        let mut ip_change = if self.dhcp_handle.is_none() {
+            self.sync_secondary_ip()
+        } else {
+            None
+        };
+
+        self.nic.begin_batch();
         let activity = self.iface.poll(ts, &mut self.nic, &mut self.sockets);
-        let mut ip_change = None;
+        self.nic.commit_batch();
 
-        if let Some(event) = self
-            .sockets
-            .get_mut::<dhcpv4::Socket<'_>>(self.dhcp_handle)
-            .poll()
-        {
-            match event {
-                DhcpEvent::Configured(cfg) => {
-                    self.iface.update_ip_addrs(|addrs| {
-                        addrs.clear();
-                        let _ = addrs.push(IpCidr::Ipv4(cfg.address));
-                    });
-                    if let Some(router) = cfg.router {
-                        let _ = self.iface.routes_mut().add_default_ipv4_route(router);
+        if let Some(dhcp_h) = self.dhcp_handle {
+            enum DhcpAction {
+                Configured(Ipv4Cidr, Option<Ipv4Address>),
+                Deconfigured,
+            }
+            let dhcp_action = self
+                .sockets
+                .get_mut::<dhcpv4::Socket<'_>>(dhcp_h)
+                .poll()
+                .map(|event| match event {
+                    DhcpEvent::Configured(cfg) => DhcpAction::Configured(cfg.address, cfg.router),
+                    DhcpEvent::Deconfigured => DhcpAction::Deconfigured,
+                });
+            if let Some(action) = dhcp_action {
+                match action {
+                    DhcpAction::Configured(cidr, router) => {
+                        self.apply_ipv4(cidr, router);
+                        self.using_fallback = false;
+                        if let Some(ref shared) = self.shared_ip {
+                            shared.publish(cidr, router);
+                        }
+                        ip_change = Some(IpChange::DhcpConfigured { cidr, router });
                     }
-                    self.leased_ip = Some(cfg.address);
-                    self.using_fallback = false;
-                    ip_change = Some(IpChange::DhcpConfigured {
-                        cidr: cfg.address,
-                        router: cfg.router,
-                    });
-                }
-                DhcpEvent::Deconfigured => {
-                    self.iface.update_ip_addrs(|addrs| addrs.clear());
-                    self.iface.routes_mut().remove_default_ipv4_route();
-                    self.leased_ip = None;
-                    self.using_fallback = false;
-                    ip_change = Some(IpChange::DhcpDeconfigured);
+                    DhcpAction::Deconfigured => {
+                        self.clear_ipv4();
+                        self.using_fallback = false;
+                        if let Some(ref shared) = self.shared_ip {
+                            shared.clear();
+                        }
+                        ip_change = Some(IpChange::DhcpDeconfigured);
+                    }
                 }
             }
-        }
 
-        if self.leased_ip.is_none()
-            && let Some(fb) = self.fallback_ipv4
-            && Duration::from_millis(uptime_ms) >= fb.after
-        {
-            self.iface.update_ip_addrs(|addrs| {
-                addrs.clear();
-                let _ = addrs.push(IpCidr::Ipv4(fb.cidr));
-            });
-            if let Some(gw) = fb.gateway {
-                let _ = self.iface.routes_mut().add_default_ipv4_route(gw);
+            if self.leased_ip.is_none()
+                && let Some(fb) = self.fallback_ipv4
+                && Duration::from_millis(uptime_ms) >= fb.after
+            {
+                self.apply_ipv4(fb.cidr, fb.gateway);
+                self.using_fallback = true;
+                if let Some(ref shared) = self.shared_ip {
+                    shared.publish(fb.cidr, fb.gateway);
+                }
+                ip_change = Some(IpChange::StaticFallback {
+                    cidr: fb.cidr,
+                    router: fb.gateway,
+                });
             }
-            self.leased_ip = Some(fb.cidr);
-            self.using_fallback = true;
-            ip_change = Some(IpChange::StaticFallback {
-                cidr: fb.cidr,
-                router: fb.gateway,
-            });
         }
 
         NetPollOutcome {
@@ -352,11 +716,14 @@ impl<'a> MetalNetStack<'a> {
     }
 
     /// Immediately flushes queued outbound TCP/UDP frames onto the NIC DMA TX
-    /// ring, returning `(uptime_ms, socket_changed)`.
+    /// ring with a single coalesced TX doorbell write, returning
+    /// `(uptime_ms, socket_changed)`.
     pub fn flush(&mut self) -> (u64, bool) {
         let flush_ms = now().as_nanos() / 1_000_000;
         let ts = SmolInstant::from_millis(flush_ms as i64);
+        self.nic.begin_batch();
         let res = self.iface.poll(ts, &mut self.nic, &mut self.sockets);
+        self.nic.commit_batch();
         (flush_ms, matches!(res, PollResult::SocketStateChanged))
     }
 
@@ -397,5 +764,118 @@ impl<'a> MetalNetStack<'a> {
         } else {
             sleep(budget.min(self.poll_fallback_interval)).await;
         }
+    }
+}
+
+/// `Send` handle carrying a secondary hardware RSS NIC queue (`queue_index >= 1`)
+/// to an AP core, where calling [`Self::into_stack`] creates a completely
+/// lock-free per-core [`MetalNetStack`] synchronized to Core 0's IPv4 lease.
+#[derive(Debug)]
+pub struct MetalNetWorkerSpec {
+    nic: MetalNetSmoltcp,
+    irq_slot: u8,
+    random_seed: u64,
+    poll_fallback_interval: Duration,
+    shared_ip: Arc<SharedIpConfig>,
+}
+
+impl MetalNetWorkerSpec {
+    /// 0-based hardware NIC RX/TX queue pair index (`>= 1`).
+    #[inline]
+    pub const fn queue_index(&self) -> u16 {
+        self.nic.queue_index()
+    }
+
+    /// Runtime device IRQ slot (`0..64`) bound to this worker queue's MSI-X vector.
+    #[inline]
+    pub const fn irq_slot(&self) -> u8 {
+        self.irq_slot
+    }
+
+    /// Materializes this worker queue into a core-local [`MetalNetStack`].
+    pub fn into_stack<'a>(self) -> MetalNetStack<'a> {
+        MetalNetStack::new_secondary(
+            self.nic,
+            self.irq_slot,
+            self.random_seed,
+            self.poll_fallback_interval,
+            self.shared_ip,
+        )
+    }
+}
+
+/// Multi-core bare-metal network pool pairing Core 0's primary DHCPv4
+/// [`MetalNetStack`] with zero or more secondary per-core RSS
+/// [`MetalNetWorkerSpec`] handles sharing one lock-free [`SharedIpConfig`].
+#[derive(Debug)]
+pub struct MetalNetPool<'a> {
+    /// Primary Queue 0 network stack running DHCPv4 + static fallback on Core 0.
+    pub primary: MetalNetStack<'a>,
+    /// Secondary per-core RSS queue specs (`1..net_queue_count`) to transfer to AP cores.
+    pub workers: Vec<MetalNetWorkerSpec>,
+    /// Lock-free IPv4 lease broadcast shared between `primary` and all `workers`.
+    pub shared_ip: Arc<SharedIpConfig>,
+}
+
+impl<'a> MetalNetPool<'a> {
+    /// Builds a [`MetalNetPool`] directly from `MetalDevices` (`nic`,
+    /// `extra_nics`, and `topology`).
+    ///
+    /// On single-queue hardware (`sq-shared-bsp` / `sq-dedicated-io`), `workers`
+    /// is empty with zero overhead; on multi-queue RSS hardware (`mq-per-core` /
+    /// `poll-mode`), each secondary NIC queue is paired 1-to-1 with its resolved
+    /// MSI-X IRQ slot and a distinct per-queue TCP ISN RNG seed.
+    pub fn from_devices(
+        primary_nic: MetalNetSmoltcp,
+        extra_nics: Vec<MetalNetSmoltcp>,
+        topology: &IoTopologyPlan,
+        base_config: NetStackConfig,
+    ) -> Self {
+        let shared_ip = Arc::new(SharedIpConfig::new());
+        let primary_slot = topology
+            .net_irq_slots
+            .first()
+            .copied()
+            .unwrap_or(base_config.irq_slot);
+        let mut primary_cfg = base_config;
+        primary_cfg.irq_slot = primary_slot;
+        let primary = MetalNetStack::new_primary_with_shared_ip(
+            primary_nic,
+            primary_cfg,
+            Some(Arc::clone(&shared_ip)),
+        );
+
+        let mut workers = Vec::with_capacity(extra_nics.len());
+        for (idx, nic) in extra_nics.into_iter().enumerate() {
+            let queue_num = idx + 1;
+            let irq_slot = topology
+                .net_irq_slots
+                .get(queue_num)
+                .copied()
+                .unwrap_or(queue_num as u8);
+            // Distinct deterministic per-queue TCP ISN entropy seed.
+            let worker_seed = base_config
+                .random_seed
+                .wrapping_add((queue_num as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            workers.push(MetalNetWorkerSpec {
+                nic,
+                irq_slot,
+                random_seed: worker_seed,
+                poll_fallback_interval: base_config.poll_fallback_interval,
+                shared_ip: Arc::clone(&shared_ip),
+            });
+        }
+
+        Self {
+            primary,
+            workers,
+            shared_ip,
+        }
+    }
+
+    /// Total number of hardware NIC queues managed by this pool (`1 + workers.len()`).
+    #[inline]
+    pub fn queue_count(&self) -> usize {
+        1 + self.workers.len()
     }
 }

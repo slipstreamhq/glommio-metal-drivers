@@ -37,7 +37,9 @@ pub use crate::net_smoltcp::{
 };
 #[cfg(feature = "metal-net")]
 pub use crate::net_stack::{
-    ConnTimeoutConfig, IpChange, MetalNetStack, NetPollOutcome, NetStackConfig, StaticFallbackIpv4,
+    ConnTimeoutConfig, DEFAULT_UDP_DATAGRAM_BYTES, IpChange, MetalNetPool, MetalNetStack,
+    MetalNetWorkerSpec, MetalUdpSocket, NetPollOutcome, NetStackConfig, SharedIpConfig,
+    StaticFallbackIpv4,
 };
 #[cfg(feature = "tls")]
 pub use crate::tls::{

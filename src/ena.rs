@@ -116,7 +116,7 @@ const ENA_INTR_REG_UNMASK: u32 = 1 << 30;
 
 const ADMIN_QUEUE_DEPTH: u16 = 32;
 const AENQ_DEPTH: u16 = 16;
-const IO_QUEUE_DEPTH: u16 = 64;
+const IO_QUEUE_DEPTH: u16 = 128;
 const SLOT_STRIDE: usize = 2048;
 const MAX_POLL_ITERS: u32 = 100_000_000;
 
@@ -426,6 +426,10 @@ pub struct EnaTx {
     tx_free_slots: Vec<u16>,
     drop_scratch: Box<[u8; ENA_MAX_FRAME_LEN]>,
     tx_drops: u64,
+    defer_doorbell: bool,
+    doorbell_dirty: bool,
+    doorbell_rings: u64,
+    tx_packets: u64,
 }
 
 // SAFETY: `EnaTx` exclusively owns its TX DMA rings, buffer pool, and doorbell MMIO.
@@ -550,12 +554,32 @@ impl EnaTx {
         if (self.tx_sq_tail & mask) == 0 {
             self.tx_sq_phase = !self.tx_sq_phase;
         }
+        self.tx_packets = self.tx_packets.saturating_add(1);
+        if self.defer_doorbell {
+            self.doorbell_dirty = true;
+        } else {
+            self.ring_tx_doorbell();
+        }
+    }
+
+    #[inline]
+    fn ring_tx_doorbell(&mut self) {
+        fence(Ordering::Release);
         // SAFETY: `tx_sq_db` is the BAR 0 doorbell address returned by `CREATE_SQ`.
         unsafe {
             ptr::write_volatile(
                 ptr::with_exposed_provenance_mut::<u32>(self.tx_sq_db),
                 self.tx_sq_tail,
             );
+        }
+        self.doorbell_rings = self.doorbell_rings.saturating_add(1);
+    }
+
+    #[inline]
+    fn flush_doorbell(&mut self) {
+        if self.doorbell_dirty {
+            self.doorbell_dirty = false;
+            self.ring_tx_doorbell();
         }
     }
 
@@ -634,6 +658,10 @@ pub struct EnaRx {
     rx_pool_phys: PhysAddr,
     /// Pre-allocated reassembly buffer used only for rare multi-descriptor RX frames.
     reassembly_buf: Box<[u8; ENA_MAX_FRAME_LEN]>,
+    defer_doorbell: bool,
+    doorbell_dirty: bool,
+    doorbell_rings: u64,
+    rx_packets: u64,
 }
 
 // SAFETY: `EnaRx` exclusively owns its RX DMA rings, buffer pool, and MMIO doorbells.
@@ -681,7 +709,7 @@ impl Drop for EnaRxBuffer<'_> {
     fn drop(&mut self) {
         if let EnaRxBacking::Direct { slot, .. } = self.backing {
             self.rx.post_rx_slot(slot);
-            self.rx.ring_rx_doorbell();
+            self.rx.notify_or_defer();
         }
     }
 }
@@ -709,7 +737,7 @@ impl EnaRx {
     }
 
     #[inline]
-    fn ring_rx_doorbell(&self) {
+    fn ring_rx_doorbell(&mut self) {
         fence(Ordering::Release);
         // SAFETY: `rx_sq_db` is the BAR 0 doorbell address returned by `CREATE_SQ`.
         unsafe {
@@ -717,6 +745,24 @@ impl EnaRx {
                 ptr::with_exposed_provenance_mut::<u32>(self.rx_sq_db),
                 self.rx_sq_tail,
             );
+        }
+        self.doorbell_rings = self.doorbell_rings.saturating_add(1);
+    }
+
+    #[inline]
+    fn notify_or_defer(&mut self) {
+        if self.defer_doorbell {
+            self.doorbell_dirty = true;
+        } else {
+            self.ring_rx_doorbell();
+        }
+    }
+
+    #[inline]
+    fn flush_doorbell(&mut self) {
+        if self.doorbell_dirty {
+            self.doorbell_dirty = false;
+            self.ring_rx_doorbell();
         }
     }
 
@@ -794,6 +840,7 @@ impl EnaRx {
                     && frag_len > 0
                     && pkt_off.saturating_add(frag_len) <= SLOT_STRIDE
                 {
+                    self.rx_packets = self.rx_packets.saturating_add(1);
                     return Some(EnaRxBuffer {
                         rx: self,
                         backing: EnaRxBacking::Direct {
@@ -805,7 +852,7 @@ impl EnaRx {
                 }
                 if slot < IO_QUEUE_DEPTH {
                     self.post_rx_slot(slot);
-                    self.ring_rx_doorbell();
+                    self.notify_or_defer();
                 }
                 continue;
             }
@@ -874,9 +921,10 @@ impl EnaRx {
             }
 
             if reposted {
-                self.ring_rx_doorbell();
+                self.notify_or_defer();
             }
             if total > 0 {
+                self.rx_packets = self.rx_packets.saturating_add(1);
                 return Some(EnaRxBuffer {
                     rx: self,
                     backing: EnaRxBacking::Reassembled { len: total },
@@ -947,6 +995,42 @@ impl EnaQueuePair {
     #[inline]
     pub const fn tx_drops(&self) -> u64 {
         self.tx.tx_drops()
+    }
+
+    /// Total Ethernet frames received on this queue pair.
+    #[inline]
+    pub const fn rx_packets(&self) -> u64 {
+        self.rx.rx_packets
+    }
+
+    /// Total Ethernet frames transmitted on this queue pair.
+    #[inline]
+    pub const fn tx_packets(&self) -> u64 {
+        self.tx.tx_packets
+    }
+
+    /// Total RX + TX MMIO doorbell writes issued on this queue pair.
+    #[inline]
+    pub const fn doorbell_rings(&self) -> u64 {
+        self.rx
+            .doorbell_rings
+            .saturating_add(self.tx.doorbell_rings)
+    }
+
+    /// Enables SPDK-style RX/TX doorbell coalescing for a poll burst.
+    #[inline]
+    pub fn begin_batch(&mut self) {
+        self.rx.defer_doorbell = true;
+        self.tx.defer_doorbell = true;
+    }
+
+    /// Ends doorbell coalescing and rings any dirty RX/TX doorbells once.
+    #[inline]
+    pub fn commit_batch(&mut self) {
+        self.rx.defer_doorbell = false;
+        self.tx.defer_doorbell = false;
+        self.rx.flush_doorbell();
+        self.tx.flush_doorbell();
     }
 
     /// Pops one received frame zero-copy along with a disjoint mutable handle to TX.
@@ -1189,6 +1273,10 @@ impl EnaDevice {
                 tx_free_slots,
                 drop_scratch: Box::new([0u8; ENA_MAX_FRAME_LEN]),
                 tx_drops: 0,
+                defer_doorbell: false,
+                doorbell_dirty: false,
+                doorbell_rings: 0,
+                tx_packets: 0,
             },
             rx: EnaRx {
                 rx_sq_virt: rx_sq_raw.cast::<EnaEthIoRxDesc>(),
@@ -1202,6 +1290,10 @@ impl EnaDevice {
                 rx_pool_virt,
                 rx_pool_phys,
                 reassembly_buf: Box::new([0u8; ENA_MAX_FRAME_LEN]),
+                defer_doorbell: false,
+                doorbell_dirty: false,
+                doorbell_rings: 0,
+                rx_packets: 0,
             },
         };
 
@@ -1441,6 +1533,10 @@ impl EnaDevice {
             rx_pool_virt,
             rx_pool_phys,
             reassembly_buf: Box::new([0u8; ENA_MAX_FRAME_LEN]),
+            defer_doorbell: false,
+            doorbell_dirty: false,
+            doorbell_rings: 0,
+            rx_packets: 0,
         };
         for slot in 0..IO_QUEUE_DEPTH {
             rx.post_rx_slot(slot);
@@ -1466,6 +1562,10 @@ impl EnaDevice {
                 tx_free_slots,
                 drop_scratch: Box::new([0u8; ENA_MAX_FRAME_LEN]),
                 tx_drops: 0,
+                defer_doorbell: false,
+                doorbell_dirty: false,
+                doorbell_rings: 0,
+                tx_packets: 0,
             },
             rx,
         })
@@ -1810,6 +1910,42 @@ impl EnaDevice {
     #[inline]
     pub const fn tx_drops(&self) -> u64 {
         self.tx.tx_drops()
+    }
+
+    /// Total Ethernet frames received on Queue 0.
+    #[inline]
+    pub const fn rx_packets(&self) -> u64 {
+        self.rx.rx_packets
+    }
+
+    /// Total Ethernet frames transmitted on Queue 0.
+    #[inline]
+    pub const fn tx_packets(&self) -> u64 {
+        self.tx.tx_packets
+    }
+
+    /// Total RX + TX MMIO doorbell writes issued on Queue 0.
+    #[inline]
+    pub const fn doorbell_rings(&self) -> u64 {
+        self.rx
+            .doorbell_rings
+            .saturating_add(self.tx.doorbell_rings)
+    }
+
+    /// Enables SPDK-style RX/TX doorbell coalescing for a poll burst.
+    #[inline]
+    pub fn begin_batch(&mut self) {
+        self.rx.defer_doorbell = true;
+        self.tx.defer_doorbell = true;
+    }
+
+    /// Ends doorbell coalescing and rings any dirty RX/TX doorbells once.
+    #[inline]
+    pub fn commit_batch(&mut self) {
+        self.rx.defer_doorbell = false;
+        self.tx.defer_doorbell = false;
+        self.rx.flush_doorbell();
+        self.tx.flush_doorbell();
     }
 
     /// Reclaims completed TX DMA slots from the TX completion ring.

@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use smoltcp::{
-    phy::{self, ChecksumCapabilities, Device, DeviceCapabilities, Medium},
+    phy::{self, Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium},
     time::Instant,
 };
 
@@ -136,8 +136,14 @@ impl Device for VirtioNetSmoltcp {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit = 1514;
-        caps.max_burst_size = Some(16);
-        caps.checksum = ChecksumCapabilities::default();
+        caps.max_burst_size = Some(32);
+        let mut csum = ChecksumCapabilities::default();
+        if self.inner.tx_csum_offload() {
+            // VirtIO-Net `VIRTIO_NET_F_CSUM` offloads TX TCP/UDP checksums in O(1).
+            csum.tcp = Checksum::Rx;
+            csum.udp = Checksum::Rx;
+        }
+        caps.checksum = csum;
         caps
     }
 }
@@ -260,7 +266,7 @@ impl Device for EnaSmoltcp {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit = 1514;
-        caps.max_burst_size = Some(16);
+        caps.max_burst_size = Some(32);
         caps.checksum = ChecksumCapabilities::default();
         caps
     }
@@ -359,6 +365,66 @@ impl MetalNetSmoltcp {
             Self::EnaQueue(n) => n.tx_drops(),
         }
     }
+
+    /// Returns `true` if hardware/hypervisor TX L4 checksum offload is active.
+    #[inline]
+    pub const fn tx_csum_offload(&self) -> bool {
+        match self {
+            Self::Virtio(n) => n.tx_csum_offload(),
+            Self::Ena(_) | Self::EnaQueue(_) => false,
+        }
+    }
+
+    /// Total Ethernet frames received on this queue.
+    #[inline]
+    pub const fn rx_packets(&self) -> u64 {
+        match self {
+            Self::Virtio(n) => n.rx_packets(),
+            Self::Ena(n) => n.rx_packets(),
+            Self::EnaQueue(n) => n.rx_packets(),
+        }
+    }
+
+    /// Total Ethernet frames transmitted on this queue.
+    #[inline]
+    pub const fn tx_packets(&self) -> u64 {
+        match self {
+            Self::Virtio(n) => n.tx_packets(),
+            Self::Ena(n) => n.tx_packets(),
+            Self::EnaQueue(n) => n.tx_packets(),
+        }
+    }
+
+    /// Total RX + TX PCIe MMIO doorbell writes issued on this queue.
+    #[inline]
+    pub const fn doorbell_rings(&self) -> u64 {
+        match self {
+            Self::Virtio(n) => n.doorbell_rings(),
+            Self::Ena(n) => n.doorbell_rings(),
+            Self::EnaQueue(n) => n.doorbell_rings(),
+        }
+    }
+
+    /// Begins an SPDK-style batched poll/flush window (coalescing all RX repost
+    /// and TX submit MMIO doorbell writes until [`Self::commit_batch`]).
+    #[inline]
+    pub fn begin_batch(&mut self) {
+        match self {
+            Self::Virtio(n) => n.begin_batch(),
+            Self::Ena(n) => n.begin_batch(),
+            Self::EnaQueue(n) => n.begin_batch(),
+        }
+    }
+
+    /// Commits any deferred RX/TX MMIO doorbell writes from the current batch.
+    #[inline]
+    pub fn commit_batch(&mut self) {
+        match self {
+            Self::Virtio(n) => n.commit_batch(),
+            Self::Ena(n) => n.commit_batch(),
+            Self::EnaQueue(n) => n.commit_batch(),
+        }
+    }
 }
 
 /// Zero-copy RX Ethernet frame token for [`MetalNetSmoltcp`].
@@ -442,8 +508,13 @@ impl Device for MetalNetSmoltcp {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit = 1514;
-        caps.max_burst_size = Some(16);
-        caps.checksum = ChecksumCapabilities::default();
+        caps.max_burst_size = Some(32);
+        let mut csum = ChecksumCapabilities::default();
+        if self.tx_csum_offload() {
+            csum.tcp = Checksum::Rx;
+            csum.udp = Checksum::Rx;
+        }
+        caps.checksum = csum;
         caps
     }
 }
