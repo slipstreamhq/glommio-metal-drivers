@@ -34,8 +34,8 @@ pub use crate::{
         EnaDeviceAttributes, EnaError, EnaRx, EnaRxBuffer, EnaTx, EnaTxPlacement,
     },
     nvme::{
-        NVME_QUEUE_DEPTH, NvmeController, NvmeCqe, NvmeError, NvmeIoQueue, NvmeNamespaceInfo,
-        NvmeSqe, PCI_CLASS_MASS_STORAGE, PCI_PROGIF_NVME, PCI_SUBCLASS_NVM,
+        NVME_QUEUE_DEPTH, NvmeCompletion, NvmeController, NvmeCqe, NvmeError, NvmeIoQueue,
+        NvmeNamespaceInfo, NvmeSqe, PCI_CLASS_MASS_STORAGE, PCI_PROGIF_NVME, PCI_SUBCLASS_NVM,
     },
     pci::{
         EcamRegion, MsixError, MsixRoute, PCI_CAP_ID_MSIX, PciAddress, PciBar, PciConfigAccess,

@@ -32,13 +32,14 @@ use glommio_metal_drivers::{
 };
 use glommio_metal_hal::{
     acpi::{parse_madt, parse_mcfg, parse_root_sdt_entries, parse_rsdp, parse_sdt_header},
-    addr::{DirectMapOffset, PhysAddr},
+    addr::{DirectMapOffset, PAGE_SIZE_4K, PhysAddr},
     arch::x86_64::{
         COM1_PORT, Serial16550, cpuid_initial_apic_id, disable_interrupts, qemu_debug_exit, rdtsc,
         read_per_cpu_self_ptr, write_gs_base,
     },
     frame_alloc::PhysFrameAllocator,
     per_cpu::PerCpuBlock,
+    slab::PageProvider,
     uefi_abi::{Handle, Status, SystemTable, parse_uefi_memory_map},
 };
 use glommio_metal_runtime::{
@@ -253,9 +254,14 @@ pub unsafe extern "efiapi" fn efi_main(
     let mut net_dev = None;
     let bsp_apic_id = cpuid_initial_apic_id();
     const NET_IRQ_SLOT: u8 = 0;
+    const NVME_IRQ_SLOT: u8 = 1;
     let net_msix_route = MsixRoute::new(
         bsp_apic_id,
-        device_irq_vector(NET_IRQ_SLOT).expect("valid IRQ slot"),
+        device_irq_vector(NET_IRQ_SLOT).expect("valid net IRQ slot"),
+    );
+    let nvme_msix_route = MsixRoute::new(
+        bsp_apic_id,
+        device_irq_vector(NVME_IRQ_SLOT).expect("valid NVMe IRQ slot"),
     );
 
     for dev in &devices {
@@ -278,7 +284,7 @@ pub unsafe extern "efiapi" fn efi_main(
             }
         } else if NvmeController::matches(dev) && nvme_ctrl.is_none() {
             let res = with_frame_provider(|p| unsafe {
-                NvmeController::init(&ecam, dev, direct_map, p, 4)
+                NvmeController::init_with_msix(&ecam, dev, direct_map, p, 4, &[nvme_msix_route])
             })
             .expect("frame provider");
             if let Ok(ctrl) = res {
@@ -408,11 +414,84 @@ pub unsafe extern "efiapi" fn efi_main(
     .expect("nvme journal-core scan_segment");
     assert_eq!(nvme_scan.frames.len(), 1);
     assert_eq!(nvme_scan.frames[0].payload, b"nvme:glommio-metal-drivers");
+
+    // 6c. Verify pipelined QD=32 zero-copy DMA NVMe writes on QID 1 + QD=32 reads on QID 2 (128 KiB)!
+    const PIPE_QD: usize = 32;
+    let lbas_per_4k = (PAGE_SIZE_4K as usize / nvme.namespace().lba_size) as u16;
+    let (w_dma_virt, w_dma_phys) =
+        with_frame_provider(|p| p.alloc_pages(PIPE_QD).expect("alloc 32 write DMA pages"))
+            .expect("frame provider");
+    let (r_dma_virt, r_dma_phys) =
+        with_frame_provider(|p| p.alloc_pages(PIPE_QD).expect("alloc 32 read DMA pages"))
+            .expect("frame provider");
+    let mut w_reqs = [(0u64, PhysAddr::ZERO, 0u16); PIPE_QD];
+    let mut r_reqs = [(0u64, PhysAddr::ZERO, 0u16); PIPE_QD];
+    for i in 0..PIPE_QD {
+        let byte_off = i * (PAGE_SIZE_4K as usize);
+        let pattern = (0x30u8).wrapping_add(i as u8);
+        // SAFETY: Freshly allocated 32-page exclusive DMA buffers.
+        unsafe {
+            ptr::write_bytes(
+                w_dma_virt.as_ptr().add(byte_off),
+                pattern,
+                PAGE_SIZE_4K as usize,
+            );
+            ptr::write_bytes(r_dma_virt.as_ptr().add(byte_off), 0, PAGE_SIZE_4K as usize);
+        }
+        let lba = 16 + (i as u64) * u64::from(lbas_per_4k);
+        w_reqs[i] = (
+            lba,
+            PhysAddr::new(w_dma_phys.as_u64() + byte_off as u64),
+            lbas_per_4k,
+        );
+        r_reqs[i] = (
+            lba,
+            PhysAddr::new(r_dma_phys.as_u64() + byte_off as u64),
+            lbas_per_4k,
+        );
+    }
+    let w_sub = nvme_queues[0]
+        .submit_write_batch_dma(&w_reqs)
+        .expect("submit QD=32 NVMe write batch");
+    assert_eq!(w_sub, PIPE_QD);
+    nvme_queues[0]
+        .enqueue_flush()
+        .expect("enqueue flush after QD=32 batch");
+    let w_done = nvme_queues[0]
+        .drain_all()
+        .expect("drain QD=32 NVMe writes + flush");
+    assert_eq!(w_done, PIPE_QD + 1);
+
+    let r_sub = nvme_queues[1]
+        .submit_read_batch_dma(&r_reqs)
+        .expect("submit QD=32 NVMe read batch");
+    assert_eq!(r_sub, PIPE_QD);
+    let r_done = nvme_queues[1].drain_all().expect("drain QD=32 NVMe reads");
+    assert_eq!(r_done, PIPE_QD);
+
+    for i in 0..PIPE_QD {
+        let byte_off = i * (PAGE_SIZE_4K as usize);
+        let expected = (0x30u8).wrapping_add(i as u8);
+        // SAFETY: Read batch completed cleanly into `r_dma_virt`.
+        let page_slice = unsafe {
+            slice::from_raw_parts(r_dma_virt.as_ptr().add(byte_off), PAGE_SIZE_4K as usize)
+        };
+        assert!(
+            page_slice.iter().all(|&b| b == expected),
+            "NVMe QD=32 page {i} mismatch"
+        );
+    }
+    with_frame_provider(|p| unsafe {
+        p.free_pages(w_dma_virt, w_dma_phys, PIPE_QD);
+        p.free_pages(r_dma_virt, r_dma_phys, PIPE_QD);
+    });
+    let nvme_msix_enabled = nvme_queues[0].msix_enabled();
     let _ = writeln!(
         serial,
-        "[drivers-smoke] nvme + journal-core WAL OK (serial={}, queues={}, lbas={}, lba_size={})",
+        "[drivers-smoke] nvme + journal-core WAL + QD=32 pipelined 128 KiB OK (serial={}, queues={}, msix={}, lbas={}, lba_size={})",
         nvme.serial_str(),
         nvme_queues.len(),
+        nvme_msix_enabled,
         nvme.namespace().lba_count,
         nvme.namespace().lba_size
     );
@@ -583,6 +662,7 @@ pub unsafe extern "efiapi" fn efi_main(
     });
 
     let msix_irqs = device_irq_count(NET_IRQ_SLOT);
+    let nvme_msix_irqs = device_irq_count(NVME_IRQ_SLOT);
     assert!(
         msix_irqs > 0,
         "expected live PCIe MSI-X interrupts on virtio-net RX (got 0)"
@@ -593,7 +673,7 @@ pub unsafe extern "efiapi" fn efi_main(
     ShardAlloc::trim();
     let _ = writeln!(
         serial,
-        "[drivers-smoke] virtio-net + smoltcp + actor-core HTTP OK (requests={served_requests}, msix_irqs={msix_irqs}, tx_drops={tx_drops}, mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
+        "[drivers-smoke] virtio-net + smoltcp + actor-core HTTP OK (requests={served_requests}, msix_irqs={msix_irqs}, nvme_msix_irqs={nvme_msix_irqs}, tx_drops={tx_drops}, mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
         mac_out[0], mac_out[1], mac_out[2], mac_out[3], mac_out[4], mac_out[5]
     );
     let _ = writeln!(serial, "GLOMMIO_METAL_DRIVERS_SMOKE_PASS");

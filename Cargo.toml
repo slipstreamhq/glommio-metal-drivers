@@ -14,5 +14,5 @@ default = ["smoltcp"]
 smoltcp = ["dep:smoltcp"]
 
 [dependencies]
-glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "85b5888", default-features = false, features = ["alloc"] }
+glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "c1ded1a", default-features = false, features = ["alloc"] }
 smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp"], optional = true }

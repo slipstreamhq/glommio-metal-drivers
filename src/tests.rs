@@ -530,3 +530,110 @@ fn virtio_net_zero_copy_rx_repost_and_zero_copy_tx_in_place() {
     assert_eq!(dropped_len, 64);
     assert_eq!(tx.tx_drops(), 1);
 }
+
+#[test]
+fn nvme_pipelined_qd32_out_of_order_completions_wraparound_and_queue_full() {
+    use crate::nvme::{
+        NVME_QUEUE_DEPTH, NvmeCompletion, NvmeCqe, NvmeError, NvmeIoQueue, NvmeNamespaceInfo,
+        NvmeSqe,
+    };
+
+    let mut sq_mem = vec![NvmeSqe::default(); usize::from(NVME_QUEUE_DEPTH)];
+    let mut cq_mem = vec![NvmeCqe::default(); usize::from(NVME_QUEUE_DEPTH)];
+    let mut bounce = vec![0u8; PAGE_SIZE_4K as usize];
+    let mut doorbells = [0u32; 2];
+
+    let sq_ptr = NonNull::new(sq_mem.as_mut_ptr()).unwrap();
+    let cq_ptr = NonNull::new(cq_mem.as_mut_ptr()).unwrap();
+    let bounce_ptr = NonNull::new(bounce.as_mut_ptr()).unwrap();
+    let sq_db = ptr::addr_of_mut!(doorbells[0]).expose_provenance();
+    let cq_db = ptr::addr_of_mut!(doorbells[1]).expose_provenance();
+    let ns = NvmeNamespaceInfo {
+        nsid: 1,
+        lba_count: 8192,
+        lba_size: 512,
+    };
+
+    // SAFETY: Exclusively owned mock NVMe rings and doorbells.
+    let mut q = unsafe {
+        NvmeIoQueue::from_raw_for_test(
+            1,
+            NVME_QUEUE_DEPTH,
+            sq_ptr,
+            cq_ptr,
+            sq_db,
+            cq_db,
+            ns,
+            bounce_ptr,
+        )
+    };
+    assert_eq!(q.max_queue_depth(), 63);
+    assert_eq!(q.available_slots(), 63);
+
+    // Run 3 rounds of QD=32 (= 96 commands across a 64-entry ring -> tests phase flip & wraparound!).
+    let mut dev_cq_tail = 0usize;
+    let mut dev_phase = true;
+    for round in 0..3u64 {
+        let mut cids = [0u16; 32];
+        for (i, cid_out) in cids.iter_mut().enumerate() {
+            let lba = (round * 32 + i as u64) * 8;
+            let phys = PhysAddr::new(0x100_0000 + (i as u64) * PAGE_SIZE_4K);
+            *cid_out = q
+                .enqueue_write_page_dma(lba, phys, 8)
+                .expect("enqueue QD=32");
+        }
+        assert_eq!(q.in_flight(), 32);
+        assert_eq!(q.available_slots(), 31);
+        // Sync API must refuse while async commands are in flight.
+        assert_eq!(q.flush(), Err(NvmeError::QueueFull));
+
+        // Ring SQ doorbell ONCE for all 32 commands.
+        q.submit_queued();
+        let expected_tail = ((round as usize + 1) * 32) % usize::from(NVME_QUEUE_DEPTH);
+        assert_eq!(doorbells[0], expected_tail as u32);
+
+        // Simulate NVMe controller completing all 32 commands in REVERSE (out-of-order) order!
+        for &cid in cids.iter().rev() {
+            cq_mem[dev_cq_tail] = NvmeCqe {
+                dw0: u32::from(cid),
+                dw1: 0,
+                sq_head: 0,
+                sq_id: 1,
+                cid,
+                status: u16::from(dev_phase),
+            };
+            dev_cq_tail += 1;
+            if dev_cq_tail == usize::from(NVME_QUEUE_DEPTH) {
+                dev_cq_tail = 0;
+                dev_phase = !dev_phase;
+            }
+        }
+
+        assert!(q.has_completion());
+        let mut comps = [NvmeCompletion {
+            cid: 0,
+            dw0: 0,
+            status_code: 0,
+        }; 64];
+        let reaped = q.poll_completions(&mut comps);
+        assert_eq!(reaped, 32);
+        assert_eq!(q.in_flight(), 0);
+        assert!(!q.has_completion());
+        assert_eq!(doorbells[1], dev_cq_tail as u32);
+        for (idx, comp) in comps[..reaped].iter().enumerate() {
+            assert!(comp.is_ok());
+            assert_eq!(comp.cid, cids[31 - idx]);
+        }
+    }
+
+    // Fill to max depth (63) and verify 64th returns QueueFull.
+    for i in 0..63u64 {
+        q.enqueue_read_page_dma(i * 8, PhysAddr::new(0x200_0000 + i * PAGE_SIZE_4K), 8)
+            .expect("enqueue up to QD=63");
+    }
+    assert_eq!(
+        q.enqueue_flush(),
+        Err(NvmeError::QueueFull),
+        "64th in-flight command must return QueueFull"
+    );
+}

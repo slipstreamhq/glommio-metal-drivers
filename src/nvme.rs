@@ -16,7 +16,10 @@ use glommio_metal_hal::{
     slab::PageProvider,
 };
 
-use crate::pci::{PciBar, PciConfigAccess, PciDeviceInfo, enable_memory_and_bus_master};
+use crate::pci::{
+    MsixRoute, PciBar, PciConfigAccess, PciDeviceInfo, configure_msix,
+    enable_memory_and_bus_master, find_msix_cap,
+};
 
 /// PCI base class for Mass Storage Controllers.
 pub const PCI_CLASS_MASS_STORAGE: u8 = 0x01;
@@ -85,6 +88,9 @@ pub enum NvmeError {
     NoNamespace,
     /// Invalid request length, alignment, LBA range, or namespace ID.
     InvalidRequest,
+    /// Queue has reached maximum in-flight command depth (`depth - 1`) or has
+    /// pipelined commands in flight when a synchronous helper was invoked.
+    QueueFull,
 }
 
 /// 64-byte NVMe Submission Queue Entry (`SQE`).
@@ -196,6 +202,35 @@ impl NvmeNamespaceInfo {
     }
 }
 
+/// Decoded completion returned by [`NvmeIoQueue::poll_completions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NvmeCompletion {
+    /// Command identifier returned by the corresponding `enqueue_*` call.
+    pub cid: u16,
+    /// Command-specific result dword 0.
+    pub dw0: u32,
+    /// 15-bit NVMe status field (`0` == success).
+    pub status_code: u16,
+}
+
+impl NvmeCompletion {
+    /// Returns `true` if the command completed with NVMe status `0`.
+    #[inline]
+    pub const fn is_ok(self) -> bool {
+        self.status_code == 0
+    }
+
+    /// Converts this completion into `Ok(dw0)` or `Err(NvmeError::CommandFailed)`.
+    #[inline]
+    pub const fn into_result(self) -> Result<u32, NvmeError> {
+        if self.status_code == 0 {
+            Ok(self.dw0)
+        } else {
+            Err(NvmeError::CommandFailed(self.status_code))
+        }
+    }
+}
+
 /// Raw NVMe Submission/Completion queue pair bound to MMIO doorbells.
 #[derive(Debug)]
 struct NvmeQueuePair {
@@ -211,6 +246,8 @@ struct NvmeQueuePair {
     cq_head: u16,
     cq_phase: bool,
     next_cid: u16,
+    in_flight: u16,
+    unflushed_sq: u16,
 }
 
 // SAFETY: Each `NvmeQueuePair` exclusively owns its DMA ring pages and MMIO
@@ -251,7 +288,36 @@ impl NvmeQueuePair {
             cq_head: 0,
             cq_phase: true,
             next_cid: 1,
+            in_flight: 0,
+            unflushed_sq: 0,
         })
+    }
+
+    #[cfg(test)]
+    unsafe fn from_raw_for_test(
+        qid: u16,
+        depth: u16,
+        sq_virt: NonNull<NvmeSqe>,
+        cq_virt: NonNull<NvmeCqe>,
+        sq_db: usize,
+        cq_db: usize,
+    ) -> Self {
+        Self {
+            qid,
+            depth,
+            sq_virt,
+            sq_phys: PhysAddr::new(0x10_0000),
+            cq_virt,
+            cq_phys: PhysAddr::new(0x10_1000),
+            sq_db,
+            cq_db,
+            sq_tail: 0,
+            cq_head: 0,
+            cq_phase: true,
+            next_cid: 1,
+            in_flight: 0,
+            unflushed_sq: 0,
+        }
     }
 
     fn alloc_cid(&mut self) -> u16 {
@@ -263,8 +329,18 @@ impl NvmeQueuePair {
         cid
     }
 
-    /// Submits a single SQE and synchronously polls the CQ until its completion arrives.
-    fn submit_and_wait(&mut self, mut sqe: NvmeSqe) -> Result<NvmeCqe, NvmeError> {
+    #[inline]
+    const fn max_in_flight(&self) -> u16 {
+        self.depth - 1
+    }
+
+    /// Writes one SQE into the submission ring without ringing the MMIO
+    /// doorbell yet, allowing callers to batch up to `depth - 1` commands into
+    /// a single [`Self::ring_sq_doorbell`] write.
+    fn enqueue_sqe(&mut self, mut sqe: NvmeSqe) -> Result<u16, NvmeError> {
+        if self.in_flight >= self.max_in_flight() {
+            return Err(NvmeError::QueueFull);
+        }
         let cid = self.alloc_cid();
         sqe.cdw0 = (sqe.cdw0 & 0x0000_FFFF) | ((cid as u32) << 16);
 
@@ -273,46 +349,116 @@ impl NvmeQueuePair {
         unsafe {
             ptr::write_volatile(self.sq_virt.as_ptr().add(slot), sqe);
         }
-        fence(Ordering::Release);
-
         self.sq_tail = (self.sq_tail + 1) % self.depth;
-        // SAFETY: `sq_db` points to the controller's 32-bit SQ tail doorbell in BAR 0.
-        unsafe {
-            ptr::write_volatile(
-                ptr::with_exposed_provenance_mut::<u32>(self.sq_db),
-                u32::from(self.sq_tail),
-            );
-        }
+        self.in_flight += 1;
+        self.unflushed_sq += 1;
+        Ok(cid)
+    }
 
+    /// Publishes all queued SQEs to the controller with a single `Release`
+    /// fence and SQ tail doorbell write.
+    #[inline]
+    fn ring_sq_doorbell(&mut self) {
+        if self.unflushed_sq == 0 {
+            return;
+        }
+        fence(Ordering::Release);
+        self.unflushed_sq = 0;
+        if self.sq_db != 0 {
+            // SAFETY: `sq_db` points to the controller's 32-bit SQ tail doorbell in BAR 0.
+            unsafe {
+                ptr::write_volatile(
+                    ptr::with_exposed_provenance_mut::<u32>(self.sq_db),
+                    u32::from(self.sq_tail),
+                );
+            }
+        }
+    }
+
+    /// Returns `true` if the next CQ slot has a ready completion matching `cq_phase`.
+    #[inline]
+    fn has_completion(&self) -> bool {
         let cq_slot = usize::from(self.cq_head);
-        for _ in 0..MAX_POLL_ITERS {
+        // SAFETY: `cq_slot < depth <= 64` fits within our 4 KiB CQ page.
+        let cqe_ptr = unsafe { self.cq_virt.as_ptr().add(cq_slot) };
+        // SAFETY: Volatile read of CQE status word to detect phase flip.
+        let status = unsafe { ptr::read_volatile(ptr::addr_of!((*cqe_ptr).status)) };
+        ((status & 1) != 0) == self.cq_phase
+    }
+
+    /// Non-blocking batch completion reap: drains up to `out.len()` ready CQEs
+    /// and updates the CQ head MMIO doorbell once for the entire batch.
+    fn poll_completions(&mut self, out: &mut [NvmeCompletion]) -> usize {
+        let mut reaped = 0usize;
+        while reaped < out.len() {
+            let cq_slot = usize::from(self.cq_head);
             // SAFETY: `cq_slot < depth <= 64` fits within our 4 KiB CQ page.
             let cqe_ptr = unsafe { self.cq_virt.as_ptr().add(cq_slot) };
-            // SAFETY: Reading volatile status word to detect phase flip.
+            // SAFETY: Volatile read of status word to check phase bit.
             let status = unsafe { ptr::read_volatile(ptr::addr_of!((*cqe_ptr).status)) };
-            if ((status & 1) != 0) == self.cq_phase {
-                fence(Ordering::Acquire);
-                // SAFETY: Device has finished writing the CQE.
-                let cqe = unsafe { ptr::read_volatile(cqe_ptr) };
+            if ((status & 1) != 0) != self.cq_phase {
+                break;
+            }
+            fence(Ordering::Acquire);
+            // SAFETY: Device has finished writing the CQE.
+            let cqe = unsafe { ptr::read_volatile(cqe_ptr) };
 
-                self.cq_head += 1;
-                if self.cq_head == self.depth {
-                    self.cq_head = 0;
-                    self.cq_phase = !self.cq_phase;
-                }
-                // SAFETY: `cq_db` points to the controller's 32-bit CQ head doorbell in BAR 0.
-                unsafe {
-                    ptr::write_volatile(
-                        ptr::with_exposed_provenance_mut::<u32>(self.cq_db),
-                        u32::from(self.cq_head),
-                    );
-                }
+            self.cq_head += 1;
+            if self.cq_head == self.depth {
+                self.cq_head = 0;
+                self.cq_phase = !self.cq_phase;
+            }
+            self.in_flight = self.in_flight.saturating_sub(1);
+            out[reaped] = NvmeCompletion {
+                cid: cqe.cid,
+                dw0: cqe.dw0,
+                status_code: cqe.status_code(),
+            };
+            reaped += 1;
+        }
+        if reaped > 0 && self.cq_db != 0 {
+            // SAFETY: `cq_db` points to the controller's 32-bit CQ head doorbell in BAR 0.
+            unsafe {
+                ptr::write_volatile(
+                    ptr::with_exposed_provenance_mut::<u32>(self.cq_db),
+                    u32::from(self.cq_head),
+                );
+            }
+        }
+        reaped
+    }
 
-                if cqe.status_code() != 0 {
-                    return Err(NvmeError::CommandFailed(cqe.status_code()));
+    /// Submits a single SQE and synchronously polls the CQ until its completion arrives.
+    ///
+    /// Rejects calls while pipelined async commands are still in flight so
+    /// asynchronous completions are never silently consumed.
+    fn submit_and_wait(&mut self, sqe: NvmeSqe) -> Result<NvmeCqe, NvmeError> {
+        if self.in_flight != 0 {
+            return Err(NvmeError::QueueFull);
+        }
+        let cid = self.enqueue_sqe(sqe)?;
+        self.ring_sq_doorbell();
+
+        let mut comp = [NvmeCompletion {
+            cid: 0,
+            dw0: 0,
+            status_code: 0,
+        }; 1];
+        for _ in 0..MAX_POLL_ITERS {
+            if self.poll_completions(&mut comp) == 1 {
+                let c = comp[0];
+                debug_assert_eq!(c.cid, cid);
+                if c.status_code != 0 {
+                    return Err(NvmeError::CommandFailed(c.status_code));
                 }
-                debug_assert_eq!(cqe.cid, cid);
-                return Ok(cqe);
+                return Ok(NvmeCqe {
+                    dw0: c.dw0,
+                    dw1: 0,
+                    sq_head: 0,
+                    sq_id: self.qid,
+                    cid: c.cid,
+                    status: 0,
+                });
             }
             core::hint::spin_loop();
         }
@@ -320,7 +466,8 @@ impl NvmeQueuePair {
     }
 }
 
-/// Lock-free per-core NVMe I/O queue pair with its own 4 KiB DMA bounce buffer.
+/// Lock-free per-core NVMe I/O queue pair supporting both synchronous helpers
+/// and pipelined async batches up to queue depth `depth - 1` (63 in-flight I/Os).
 ///
 /// Each worker core in a thread-per-core Glommio unikernel can own an
 /// independent [`NvmeIoQueue`] obtained from [`NvmeController::take_io_queues`]
@@ -331,6 +478,7 @@ pub struct NvmeIoQueue {
     ns: NvmeNamespaceInfo,
     bounce_virt: NonNull<u8>,
     bounce_phys: PhysAddr,
+    msix_enabled: bool,
 }
 
 // SAFETY: `NvmeIoQueue` exclusively owns its SQ, CQ, and bounce DMA page.
@@ -347,6 +495,207 @@ impl NvmeIoQueue {
     #[inline]
     pub const fn namespace(&self) -> NvmeNamespaceInfo {
         self.ns
+    }
+
+    /// Maximum number of simultaneously in-flight commands supported (`depth - 1`, typically `63`).
+    #[inline]
+    pub const fn max_queue_depth(&self) -> u16 {
+        self.qp.max_in_flight()
+    }
+
+    /// Number of commands currently submitted and awaiting completion.
+    #[inline]
+    pub const fn in_flight(&self) -> u16 {
+        self.qp.in_flight
+    }
+
+    /// Number of free submission slots currently available without waiting.
+    #[inline]
+    pub const fn available_slots(&self) -> u16 {
+        self.qp.max_in_flight().saturating_sub(self.qp.in_flight)
+    }
+
+    /// Returns `true` if PCIe MSI-X completion interrupts are enabled on this I/O CQ.
+    #[inline]
+    pub const fn msix_enabled(&self) -> bool {
+        self.msix_enabled
+    }
+
+    /// Returns `true` if at least one completion is ready to reap via [`Self::poll_completions`].
+    #[inline]
+    pub fn has_completion(&self) -> bool {
+        self.qp.has_completion()
+    }
+
+    fn build_rw_sqe(
+        &self,
+        opcode: u8,
+        start_lba: u64,
+        phys_addr: PhysAddr,
+        lba_count: u16,
+    ) -> Result<NvmeSqe, NvmeError> {
+        let bytes = usize::from(lba_count).saturating_mul(self.ns.lba_size);
+        if lba_count == 0
+            || bytes > PAGE_SIZE_4K as usize
+            || (phys_addr.as_u64() & (PAGE_SIZE_4K - 1)) != 0
+            || start_lba.saturating_add(u64::from(lba_count)) > self.ns.lba_count
+        {
+            return Err(NvmeError::InvalidRequest);
+        }
+        let mut sqe = NvmeSqe::new(opcode, 0);
+        sqe.nsid = self.ns.nsid;
+        sqe.prp1 = phys_addr.as_u64();
+        sqe.cdw10 = start_lba as u32;
+        sqe.cdw11 = (start_lba >> 32) as u32;
+        sqe.cdw12 = u32::from(lba_count - 1);
+        Ok(sqe)
+    }
+
+    /// Enqueues a zero-copy 4 KiB DMA read without ringing the SQ doorbell yet.
+    ///
+    /// Call [`Self::submit_queued`] after enqueueing a batch of 1..=63 commands,
+    /// then reap completions via [`Self::poll_completions`] or [`Self::drain_all`].
+    pub fn enqueue_read_page_dma(
+        &mut self,
+        start_lba: u64,
+        phys_addr: PhysAddr,
+        lba_count: u16,
+    ) -> Result<u16, NvmeError> {
+        let sqe = self.build_rw_sqe(NVM_OP_READ, start_lba, phys_addr, lba_count)?;
+        self.qp.enqueue_sqe(sqe)
+    }
+
+    /// Enqueues a zero-copy 4 KiB DMA write without ringing the SQ doorbell yet.
+    pub fn enqueue_write_page_dma(
+        &mut self,
+        start_lba: u64,
+        phys_addr: PhysAddr,
+        lba_count: u16,
+    ) -> Result<u16, NvmeError> {
+        let sqe = self.build_rw_sqe(NVM_OP_WRITE, start_lba, phys_addr, lba_count)?;
+        self.qp.enqueue_sqe(sqe)
+    }
+
+    /// Enqueues an NVMe Flush command without ringing the SQ doorbell yet.
+    pub fn enqueue_flush(&mut self) -> Result<u16, NvmeError> {
+        let mut sqe = NvmeSqe::new(NVM_OP_FLUSH, 0);
+        sqe.nsid = self.ns.nsid;
+        self.qp.enqueue_sqe(sqe)
+    }
+
+    /// Rings the NVMe SQ tail doorbell once for all previously enqueued commands.
+    #[inline]
+    pub fn submit_queued(&mut self) {
+        self.qp.ring_sq_doorbell();
+    }
+
+    /// Enqueues a batch of zero-copy 4 KiB DMA reads (`(start_lba, phys_addr, lba_count)`)
+    /// and rings the SQ doorbell once, returning the number of commands submitted.
+    pub fn submit_read_batch_dma(
+        &mut self,
+        requests: &[(u64, PhysAddr, u16)],
+    ) -> Result<usize, NvmeError> {
+        let mut submitted = 0usize;
+        for &(lba, phys, count) in requests {
+            if self.available_slots() == 0 {
+                break;
+            }
+            self.enqueue_read_page_dma(lba, phys, count)?;
+            submitted += 1;
+        }
+        if submitted > 0 {
+            self.submit_queued();
+        }
+        Ok(submitted)
+    }
+
+    /// Enqueues a batch of zero-copy 4 KiB DMA writes (`(start_lba, phys_addr, lba_count)`)
+    /// and rings the SQ doorbell once, returning the number of commands submitted.
+    pub fn submit_write_batch_dma(
+        &mut self,
+        requests: &[(u64, PhysAddr, u16)],
+    ) -> Result<usize, NvmeError> {
+        let mut submitted = 0usize;
+        for &(lba, phys, count) in requests {
+            if self.available_slots() == 0 {
+                break;
+            }
+            self.enqueue_write_page_dma(lba, phys, count)?;
+            submitted += 1;
+        }
+        if submitted > 0 {
+            self.submit_queued();
+        }
+        Ok(submitted)
+    }
+
+    /// Non-blocking completion reap: drains up to `out.len()` completed
+    /// commands from the CQ and rings the CQ head doorbell once.
+    #[inline]
+    pub fn poll_completions(&mut self, out: &mut [NvmeCompletion]) -> usize {
+        self.qp.poll_completions(out)
+    }
+
+    /// Flushes any queued SQEs and polls until all currently in-flight commands
+    /// complete, returning the number of completions reaped (or the first NVMe
+    /// command error after draining all remaining in-flight entries).
+    pub fn drain_all(&mut self) -> Result<usize, NvmeError> {
+        self.submit_queued();
+        let mut total = 0usize;
+        let mut first_err: Option<NvmeError> = None;
+        let mut buf = [NvmeCompletion {
+            cid: 0,
+            dw0: 0,
+            status_code: 0,
+        }; 32];
+        let mut spins = 0u32;
+        while self.in_flight() > 0 {
+            let n = self.poll_completions(&mut buf);
+            if n == 0 {
+                spins += 1;
+                if spins >= MAX_POLL_ITERS {
+                    return Err(NvmeError::Timeout);
+                }
+                core::hint::spin_loop();
+                continue;
+            }
+            spins = 0;
+            for c in &buf[..n] {
+                if first_err.is_none()
+                    && let Err(e) = c.into_result()
+                {
+                    first_err = Some(e);
+                }
+            }
+            total += n;
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(total)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn from_raw_for_test(
+        qid: u16,
+        depth: u16,
+        sq_virt: NonNull<NvmeSqe>,
+        cq_virt: NonNull<NvmeCqe>,
+        sq_db: usize,
+        cq_db: usize,
+        ns: NvmeNamespaceInfo,
+        bounce_virt: NonNull<u8>,
+    ) -> Self {
+        Self {
+            qp: unsafe {
+                NvmeQueuePair::from_raw_for_test(qid, depth, sq_virt, cq_virt, sq_db, cq_db)
+            },
+            ns,
+            bounce_virt,
+            bounce_phys: PhysAddr::new(0x20_0000),
+            msix_enabled: false,
+        }
     }
 
     /// Reads `buf.len()` bytes (a non-zero multiple of `namespace().lba_size`)
@@ -423,20 +772,7 @@ impl NvmeIoQueue {
         phys_addr: PhysAddr,
         lba_count: u16,
     ) -> Result<(), NvmeError> {
-        let bytes = usize::from(lba_count).saturating_mul(self.ns.lba_size);
-        if lba_count == 0
-            || bytes > PAGE_SIZE_4K as usize
-            || (phys_addr.as_u64() & (PAGE_SIZE_4K - 1)) != 0
-            || start_lba.saturating_add(u64::from(lba_count)) > self.ns.lba_count
-        {
-            return Err(NvmeError::InvalidRequest);
-        }
-        let mut sqe = NvmeSqe::new(NVM_OP_READ, 0);
-        sqe.nsid = self.ns.nsid;
-        sqe.prp1 = phys_addr.as_u64();
-        sqe.cdw10 = start_lba as u32;
-        sqe.cdw11 = (start_lba >> 32) as u32;
-        sqe.cdw12 = u32::from(lba_count - 1);
+        let sqe = self.build_rw_sqe(NVM_OP_READ, start_lba, phys_addr, lba_count)?;
         self.qp.submit_and_wait(sqe)?;
         Ok(())
     }
@@ -449,20 +785,7 @@ impl NvmeIoQueue {
         phys_addr: PhysAddr,
         lba_count: u16,
     ) -> Result<(), NvmeError> {
-        let bytes = usize::from(lba_count).saturating_mul(self.ns.lba_size);
-        if lba_count == 0
-            || bytes > PAGE_SIZE_4K as usize
-            || (phys_addr.as_u64() & (PAGE_SIZE_4K - 1)) != 0
-            || start_lba.saturating_add(u64::from(lba_count)) > self.ns.lba_count
-        {
-            return Err(NvmeError::InvalidRequest);
-        }
-        let mut sqe = NvmeSqe::new(NVM_OP_WRITE, 0);
-        sqe.nsid = self.ns.nsid;
-        sqe.prp1 = phys_addr.as_u64();
-        sqe.cdw10 = start_lba as u32;
-        sqe.cdw11 = (start_lba >> 32) as u32;
-        sqe.cdw12 = u32::from(lba_count - 1);
+        let sqe = self.build_rw_sqe(NVM_OP_WRITE, start_lba, phys_addr, lba_count)?;
         self.qp.submit_and_wait(sqe)?;
         Ok(())
     }
@@ -501,7 +824,7 @@ impl NvmeController {
 
     /// Initializes an NVMe controller at `dev`, identifies its controller and
     /// first active namespace, and allocates up to `desired_io_queues` lock-free
-    /// I/O queue pairs (clamped to `1..=hardware_max`).
+    /// poll-mode I/O queue pairs (clamped to `1..=hardware_max`).
     ///
     /// # Safety
     ///
@@ -513,6 +836,30 @@ impl NvmeController {
         direct_map: DirectMapOffset,
         pages: &mut P,
         desired_io_queues: u16,
+    ) -> Result<Self, NvmeError> {
+        // SAFETY: Caller guarantees mapped MMIO BAR 0.
+        unsafe { Self::init_with_msix(access, dev, direct_map, pages, desired_io_queues, &[]) }
+    }
+
+    /// Initializes an NVMe controller at `dev` and optionally enables PCIe MSI-X
+    /// interrupts on I/O CQs `1..=io_msix_routes.len()` (routing queue `i` to
+    /// `io_msix_routes[i]` via MSI-X table entry `i + 1`).
+    ///
+    /// Queues beyond `io_msix_routes.len()` (or all queues if the controller has
+    /// no MSI-X capability) operate cleanly in poll mode (`IEN = 0`).
+    ///
+    /// # Safety
+    ///
+    /// `dev`'s BAR 0 and MSI-X table BAR (when `io_msix_routes` is non-empty)
+    /// must be mapped readable/writable as uncacheable MMIO via `direct_map`,
+    /// and valid IDT handlers must be installed for every route vector.
+    pub unsafe fn init_with_msix<A: PciConfigAccess, P: PageProvider>(
+        access: &A,
+        dev: &PciDeviceInfo,
+        direct_map: DirectMapOffset,
+        pages: &mut P,
+        desired_io_queues: u16,
+        io_msix_routes: &[MsixRoute],
     ) -> Result<Self, NvmeError> {
         if !Self::matches(dev) {
             return Err(NvmeError::NotNvmeDevice);
@@ -609,15 +956,41 @@ impl NvmeController {
         let alloc_cq = (((q_cqe.dw0 >> 16) & 0xFFFF) as u16).saturating_add(1);
         let actual_queues = req_q.min(alloc_sq).min(alloc_cq).max(1);
 
+        // 6b. Optionally program PCIe MSI-X entries `1..=N` for I/O CQs (leaving entry 0 for Admin).
+        let mut msix_active_queues = 0u16;
+        if !io_msix_routes.is_empty()
+            && let Some(cap) = find_msix_cap(access, dev.addr)
+            && cap.table_size >= 2
+        {
+            let max_vec_queues = (cap.table_size - 1).min(actual_queues);
+            let bind_count = (io_msix_routes.len().min(usize::from(max_vec_queues))) as u16;
+            if bind_count > 0 {
+                let mut entries = Vec::with_capacity(usize::from(bind_count));
+                for qid in 1..=bind_count {
+                    entries.push((qid, io_msix_routes[usize::from(qid - 1)]));
+                }
+                // SAFETY: Caller guarantees mapped MSI-X BAR and installed IDT stubs.
+                if unsafe { configure_msix(access, dev, direct_map, &entries) }.is_ok() {
+                    msix_active_queues = bind_count;
+                }
+            }
+        }
+
         // 7. Create I/O CQ + SQ pairs (QID 1..=actual_queues).
         let mut io_queues = Vec::with_capacity(usize::from(actual_queues));
         for qid in 1..=actual_queues {
             let qp = NvmeQueuePair::alloc(qid, queue_depth, bar_virt, doorbell_stride, pages)?;
+            let use_msix = qid <= msix_active_queues;
 
             let mut create_cq = NvmeSqe::new(ADMIN_OP_CREATE_IO_CQ, 0);
             create_cq.prp1 = qp.cq_phys.as_u64();
             create_cq.cdw10 = (u32::from(queue_depth - 1) << 16) | u32::from(qid);
-            create_cq.cdw11 = 0x1; // PC=1 (physically contiguous), IEN=0 (polling)
+            create_cq.cdw11 = if use_msix {
+                // IV = qid (bits 31:16), IEN = 1 (bit 1), PC = 1 (bit 0)
+                (u32::from(qid) << 16) | 0x3
+            } else {
+                0x1 // PC=1 (physically contiguous), IEN=0 (polling)
+            };
             admin.submit_and_wait(create_cq)?;
 
             let mut create_sq = NvmeSqe::new(ADMIN_OP_CREATE_IO_SQ, 0);
@@ -635,6 +1008,7 @@ impl NvmeController {
                 ns: namespace,
                 bounce_virt,
                 bounce_phys,
+                msix_enabled: use_msix,
             });
         }
 
