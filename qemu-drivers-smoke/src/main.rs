@@ -22,7 +22,7 @@ use actor_core::{
     local_mailbox, run_actor_with_handles,
 };
 use glommio_metal_drivers::{
-    EcamRegion, VirtioBlk, VirtioNet, VirtioNetSmoltcp, VirtioRng,
+    EcamRegion, MetalNetSmoltcp, NvmeController, VirtioBlk, VirtioNet, VirtioRng,
     smoltcp::{
         iface::{Config as IfaceConfig, Interface, PollResult, SocketSet},
         socket::tcp::{self, State as TcpState},
@@ -248,6 +248,7 @@ pub unsafe extern "efiapi" fn efi_main(
 
     let mut rng_dev = None;
     let mut blk_dev = None;
+    let mut nvme_ctrl = None;
     let mut net_dev = None;
 
     for dev in &devices {
@@ -268,6 +269,14 @@ pub unsafe extern "efiapi" fn efi_main(
                     blk_dev = Some(b);
                 }
             }
+        } else if NvmeController::matches(dev) && nvme_ctrl.is_none() {
+            let res = with_frame_provider(|p| unsafe {
+                NvmeController::init(&ecam, dev, direct_map, p, 4)
+            })
+            .expect("frame provider");
+            if let Ok(ctrl) = res {
+                nvme_ctrl = Some(ctrl);
+            }
         } else if VirtioNet::matches(dev) && net_dev.is_none() {
             let res =
                 with_frame_provider(|p| unsafe { VirtioNet::init(&ecam, dev, direct_map, p) })
@@ -280,6 +289,7 @@ pub unsafe extern "efiapi" fn efi_main(
 
     let mut rng = rng_dev.expect("virtio-rng-pci device not found");
     let mut blk = blk_dev.expect("4 MiB virtio-blk-pci WAL disk not found");
+    let mut nvme = nvme_ctrl.expect("PCIe NVMe controller not found");
     let net = net_dev.expect("virtio-net-pci device not found");
 
     // 5. Verify `virtio-rng` hardware entropy.
@@ -349,10 +359,56 @@ pub unsafe extern "efiapi" fn efi_main(
         wal_event_count
     );
 
-    // 7. Bring up `smoltcp` over `virtio-net` and run a live `glommio-core` + `actor-core`
+    // 6b. Verify PCIe NVMe controller + multi-queue (QID 1 write -> QID 2 read) + `journal-core` WAL.
+    let mut nvme_queues = nvme.take_io_queues();
+    assert!(
+        nvme_queues.len() >= 2,
+        "expected >= 2 per-core NVMe I/O queues"
+    );
+    let mut nvme_wal = vec![0u8; 0];
+    nvme_wal.extend_from_slice(&encode_segment_header());
+    encode_event_frame(
+        "nvme-node-0",
+        1,
+        3_000_000,
+        b"nvme:glommio-metal-drivers",
+        DEFAULT_MAX_FRAME_BYTES,
+        &mut nvme_wal,
+    )
+    .expect("encode nvme event");
+    let mut nvme_wbuf = [0u8; 4096];
+    nvme_wbuf[..nvme_wal.len()].copy_from_slice(&nvme_wal);
+    nvme_queues[0]
+        .write_blocks(0, &nvme_wbuf)
+        .expect("nvme QID 1 write_blocks");
+    nvme_queues[0].flush().expect("nvme QID 1 flush");
+
+    let mut nvme_rbuf = [0u8; 4096];
+    nvme_queues[1]
+        .read_blocks(0, &mut nvme_rbuf)
+        .expect("nvme QID 2 read_blocks");
+    assert_eq!(&nvme_rbuf[..nvme_wal.len()], nvme_wal.as_slice());
+    let nvme_scan = scan_segment(
+        &nvme_rbuf[..nvme_wal.len()],
+        DEFAULT_MAX_FRAME_BYTES,
+        RecoveryMode::Strict,
+    )
+    .expect("nvme journal-core scan_segment");
+    assert_eq!(nvme_scan.frames.len(), 1);
+    assert_eq!(nvme_scan.frames[0].payload, b"nvme:glommio-metal-drivers");
+    let _ = writeln!(
+        serial,
+        "[drivers-smoke] nvme + journal-core WAL OK (serial={}, queues={}, lbas={}, lba_size={})",
+        nvme.serial_str(),
+        nvme_queues.len(),
+        nvme.namespace().lba_count,
+        nvme.namespace().lba_size
+    );
+
+    // 7. Bring up `smoltcp` over `MetalNetSmoltcp::Virtio` and run a live `glommio-core` + `actor-core`
     //    HTTP/1.1 server on 10.0.2.15:8080 (QEMU SLIRP user-mode networking).
     let mac = net.mac_address();
-    let mut nic = VirtioNetSmoltcp::new(net);
+    let mut nic = MetalNetSmoltcp::Virtio(net);
     let mut iface_cfg = IfaceConfig::new(EthernetAddress(mac).into());
     iface_cfg.random_seed = u64::from_le_bytes(entropy[0..8].try_into().unwrap());
     let mut iface = Interface::new(iface_cfg, &mut nic, SmolInstant::from_millis(0));

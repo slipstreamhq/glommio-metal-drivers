@@ -215,3 +215,128 @@ fn split_virtqueue_chains_and_recycles_descriptors_across_wraparound() {
         assert_eq!(vq.free_count(), 8);
     }
 }
+
+#[test]
+fn nvme_identify_namespace_and_cqe_decoding() {
+    use crate::nvme::{
+        NvmeController, NvmeCqe, NvmeSqe, PCI_CLASS_MASS_STORAGE, PCI_PROGIF_NVME,
+        PCI_SUBCLASS_NVM, decode_identify_namespace,
+    };
+    use crate::pci::PciDeviceInfo;
+
+    let nvme_dev = PciDeviceInfo {
+        addr: PciAddress::new(0, 0, 4, 0),
+        vendor_id: 0x1D0F,
+        device_id: 0x8061,
+        class_code: PCI_CLASS_MASS_STORAGE,
+        subclass: PCI_SUBCLASS_NVM,
+        prog_if: PCI_PROGIF_NVME,
+        revision_id: 0,
+        header_type: 0,
+        bars: [None; 6],
+    };
+    assert!(NvmeController::matches(&nvme_dev));
+
+    let sqe = NvmeSqe::new(0x02, 0x1234);
+    assert_eq!(sqe.cdw0 & 0xFF, 0x02);
+    assert_eq!(sqe.cdw0 >> 16, 0x1234);
+
+    let cqe_ok = NvmeCqe {
+        dw0: 0,
+        dw1: 0,
+        sq_head: 1,
+        sq_id: 1,
+        cid: 0x1234,
+        status: 0x0001, // phase=1, status_code=0
+    };
+    assert!(cqe_ok.phase());
+    assert_eq!(cqe_ok.status_code(), 0);
+
+    let cqe_err = NvmeCqe {
+        status: (0x0002 << 1), // phase=0, status_code=2 (Invalid Field)
+        ..cqe_ok
+    };
+    assert!(!cqe_err.phase());
+    assert_eq!(cqe_err.status_code(), 2);
+
+    // 512-byte LBA namespace (`NSZE = 8192`, `FLBAS = 0`, `LBAF[0].LBADS = 9`).
+    let mut id_ns = [0u8; 4096];
+    id_ns[0..8].copy_from_slice(&8192u64.to_le_bytes());
+    id_ns[26] = 0;
+    id_ns[128 + 2] = 9;
+    let ns512 = decode_identify_namespace(1, &id_ns).expect("valid 512B namespace");
+    assert_eq!(ns512.nsid, 1);
+    assert_eq!(ns512.lba_count, 8192);
+    assert_eq!(ns512.lba_size, 512);
+    assert_eq!(ns512.capacity_bytes(), 4 * 1024 * 1024);
+
+    // 4096-byte LBA namespace (`FLBAS = 1`, `LBAF[1].LBADS = 12`).
+    id_ns[26] = 1;
+    id_ns[128 + 4 + 2] = 12;
+    let ns4k = decode_identify_namespace(2, &id_ns).expect("valid 4KiB namespace");
+    assert_eq!(ns4k.lba_size, 4096);
+    assert_eq!(ns4k.capacity_bytes(), 8192 * 4096);
+
+    // Inactive namespace (`NSZE = 0`).
+    id_ns[0..8].copy_from_slice(&0u64.to_le_bytes());
+    assert!(decode_identify_namespace(1, &id_ns).is_none());
+}
+
+#[test]
+fn ena_descriptors_and_attributes_match_hardware_abi() {
+    use crate::ena::{
+        AMAZON_PCI_VENDOR_ID, ENA_PCI_DEVICE_ID_LLQ_VF, ENA_PCI_DEVICE_ID_VF, EnaDevice,
+        EnaEthIoRxDesc, EnaEthIoTxDesc, decode_device_attributes,
+    };
+    use crate::pci::PciDeviceInfo;
+
+    for dev_id in [ENA_PCI_DEVICE_ID_VF, ENA_PCI_DEVICE_ID_LLQ_VF] {
+        let dev = PciDeviceInfo {
+            addr: PciAddress::new(0, 0, 5, 0),
+            vendor_id: AMAZON_PCI_VENDOR_ID,
+            device_id: dev_id,
+            class_code: 0x02,
+            subclass: 0x00,
+            prog_if: 0x00,
+            revision_id: 0,
+            header_type: 0,
+            bars: [None; 6],
+        };
+        assert!(EnaDevice::matches(&dev));
+    }
+
+    // Verify TX descriptor split `req_id` encoding (`req_id = 0x1A5B` -> lo=0x25B, hi=0x06).
+    let tx =
+        EnaEthIoTxDesc::single_buffer(PhysAddr::new(0x0001_2345_6789_A000), 1420, 64, 0x1A5B, true);
+    assert_eq!(tx.len_ctrl & 0xFFFF, 1420);
+    assert_eq!((tx.len_ctrl >> 16) & 0x3F, 0x1A5B >> 10);
+    assert_eq!((tx.len_ctrl >> 24) & 1, 1); // phase
+    assert_ne!(tx.len_ctrl & (1 << 26), 0); // first
+    assert_ne!(tx.len_ctrl & (1 << 27), 0); // last
+    assert_ne!(tx.len_ctrl & (1 << 28), 0); // comp_req
+    assert_eq!(tx.meta_ctrl >> 22, 0x1A5B & 0x3FF);
+    assert_eq!(tx.buff_addr_lo, 0x6789_A000);
+    assert_eq!(tx.buff_addr_hi_hdr_sz & 0xFFFF, 0x2345);
+    assert_eq!(tx.buff_addr_hi_hdr_sz >> 24, 64);
+
+    // Verify RX descriptor layout.
+    let rx = EnaEthIoRxDesc::single_buffer(PhysAddr::new(0x0000_0008_CAFE_0000), 1536, 42, true);
+    assert_eq!(rx.length, 1536);
+    assert_eq!(rx.req_id, 42);
+    assert_eq!(rx.ctrl, (1 << 0) | (1 << 2) | (1 << 3) | (1 << 4));
+    assert_eq!(rx.buff_addr_lo, 0xCAFE_0000);
+    assert_eq!(rx.buff_addr_hi, 0x0008);
+
+    // Verify MAC + MTU decoding from `ENA_ADMIN_DEVICE_ATTRIBUTES`.
+    let mut words = [0u32; 14];
+    words[0] = 1; // impl_id
+    words[2] = (1 << 1) | (1 << 4) | (1 << 14); // supported_features
+    words[4] = 48; // phys_addr_width
+    words[6] = u32::from_le_bytes([0x06, 0x12, 0x34, 0x56]);
+    words[7] = u32::from_le_bytes([0x78, 0x9A, 0x00, 0x00]);
+    words[8] = 9001; // max_mtu
+    let attrs = decode_device_attributes(&words);
+    assert_eq!(attrs.mac_addr, [0x06, 0x12, 0x34, 0x56, 0x78, 0x9A]);
+    assert_eq!(attrs.max_mtu, 9001);
+    assert_eq!(attrs.phys_addr_width, 48);
+}

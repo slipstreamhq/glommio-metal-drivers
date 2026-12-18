@@ -1,6 +1,6 @@
 # `glommio-metal-drivers`
 
-Pure-Rust `#![no_std]` + `alloc` Layer 2/3 PCIe ECAM and VirtIO 1.x drivers (`virtio-blk`, `virtio-net`, `virtio-rng`) with `smoltcp` TCP/IP integration for bare-metal Glommio unikernels.
+Pure-Rust `#![no_std]` + `alloc` Layer 2/3 PCIe ECAM, VirtIO 1.x (`virtio-blk`, `virtio-net`, `virtio-rng`), PCIe NVMe 1.4+, and AWS Nitro ENA drivers with `smoltcp` TCP/IP integration for bare-metal Glommio unikernels.
 
 ## Components
 
@@ -9,7 +9,9 @@ Pure-Rust `#![no_std]` + `alloc` Layer 2/3 PCIe ECAM and VirtIO 1.x drivers (`vi
 - **`virtio::blk`** (`VirtioBlk`): Poll-mode 512-byte sector read/write and `VIRTIO_BLK_T_FLUSH` over DMA bounce buffers.
 - **`virtio::net`** (`VirtioNet`): Pre-posted DMA RX ring and zero-allocation TX buffer recycling with 12-byte VirtIO 1.0+ headers.
 - **`virtio::rng`** (`VirtioRng`): Hardware/hypervisor CSPRNG entropy source.
-- **`net_smoltcp`** (`#![forbid(unsafe_code)]`, feature `smoltcp`): `smoltcp::phy::Device` implementation over `VirtioNet`.
+- **`nvme`** (`NvmeController`, `NvmeIoQueue`): Pure-Rust PCIe NVMe 1.4+ driver with Admin queue, `Identify Controller`/`Identify Namespace`, and per-core lock-free I/O SQ/CQ pairs (`read_blocks`, `write_blocks`, zero-copy `read_page_dma`/`write_page_dma`, `flush`).
+- **`ena`** (`EnaDevice`): Pure-Rust AWS EC2 Nitro Elastic Network Adapter driver (`BAR 0` + optional `BAR 2` Low Latency Queue, read-less DMA MMIO register reads, Admin Queue `AQ`/`ACQ`/`AENQ`, poll-mode TX/RX queues).
+- **`net_smoltcp`** (`#![forbid(unsafe_code)]`, feature `smoltcp`): `smoltcp::phy::Device` adapters for `VirtioNetSmoltcp`, `EnaSmoltcp`, and unified `MetalNetSmoltcp` (auto-selecting VirtIO or AWS ENA at boot).
 
 ## Verification
 

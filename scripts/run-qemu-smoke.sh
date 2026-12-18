@@ -73,6 +73,9 @@ cp "$EFI_BIN" "$ESP_DIR/EFI/BOOT/BOOTX64.EFI"
 WAL_IMG="$WORK_DIR/wal.img"
 truncate -s 4M "$WAL_IMG"
 
+NVME_IMG="$WORK_DIR/nvme.img"
+truncate -s 4M "$NVME_IMG"
+
 HOST_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 
 QEMU_FW_ARGS=()
@@ -112,6 +115,8 @@ qemu-system-x86_64 \
     -device virtio-blk-pci,drive=esp,bootindex=1 \
     -drive "id=wal,format=raw,if=none,file=$WAL_IMG" \
     -device virtio-blk-pci,drive=wal,disable-legacy=on \
+    -drive "id=nvme0,format=raw,if=none,file=$NVME_IMG" \
+    -device nvme,drive=nvme0,serial=GLOMMIO-NVME-0 \
     -object rng-random,id=rng0,filename=/dev/urandom \
     -device virtio-rng-pci,rng=rng0,disable-legacy=on \
     -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${HOST_PORT}-:8080" \
@@ -170,10 +175,14 @@ if ! grep -q "GLOMMIO_METAL_DRIVERS_SMOKE_PASS" "$LOG_FILE"; then
     exit 1
 fi
 
-# Verify host-side disk image actually contains the persisted journal-core WAL bytes!
+# Verify host-side disk images actually contain the persisted journal-core WAL bytes!
 if ! grep -qa "boot:glommio-metal-drivers" "$WAL_IMG"; then
     echo "error: expected persisted journal-core WAL payload in host wal.img!" >&2
     exit 1
 fi
-echo "==> Host verified persisted journal-core WAL payload inside wal.img!"
-echo "==> QEMU UEFI bare-metal drivers + disk + HTTP actor smoke test PASSED!"
+if ! grep -qa "nvme:glommio-metal-drivers" "$NVME_IMG"; then
+    echo "error: expected persisted journal-core WAL payload in host nvme.img!" >&2
+    exit 1
+fi
+echo "==> Host verified persisted journal-core WAL payloads inside wal.img and nvme.img!"
+echo "==> QEMU UEFI bare-metal drivers + VirtIO/NVMe + HTTP actor smoke test PASSED!"

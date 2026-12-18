@@ -4,9 +4,9 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
 license = "Apache-2.0 OR MIT"
-description = "Pure-Rust no_std + alloc PCIe ECAM and VirtIO 1.x drivers (blk, net, rng) with smoltcp integration for bare-metal Glommio"
+description = "Pure-Rust no_std + alloc PCIe ECAM, VirtIO 1.x, PCIe NVMe, and AWS ENA drivers with smoltcp integration for bare-metal Glommio"
 repository = "https://github.com/slipstreamhq/glommio-metal-drivers"
-keywords = ["no-std", "bare-metal", "virtio", "pcie", "glommio"]
+keywords = ["no-std", "bare-metal", "nvme", "ena", "virtio"]
 categories = ["no-std", "hardware-support", "network-programming"]
 
 [features]

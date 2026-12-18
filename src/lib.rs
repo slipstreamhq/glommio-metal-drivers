@@ -1,7 +1,8 @@
 //! # `glommio-metal-drivers`
 //!
-//! Pure-Rust `#![no_std]` + `alloc` PCIe ECAM enumeration and VirtIO 1.x
-//! modern drivers (`virtio-blk`, `virtio-net`, `virtio-rng`) with optional
+//! Pure-Rust `#![no_std]` + `alloc` PCIe ECAM enumeration, VirtIO 1.x modern
+//! drivers (`virtio-blk`, `virtio-net`, `virtio-rng`), PCIe NVMe 1.4+ storage
+//! with per-core lock-free queues, and AWS Nitro ENA networking with optional
 //! [`smoltcp`] integration for bare-metal Glommio unikernels.
 
 #![no_std]
@@ -12,16 +13,30 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod ena;
 #[cfg(feature = "smoltcp")]
 pub mod net_smoltcp;
+pub mod nvme;
 pub mod pci;
 #[cfg(test)]
 mod tests;
 pub mod virtio;
 
 #[cfg(feature = "smoltcp")]
-pub use crate::net_smoltcp::{VirtioNetSmoltcp, VirtioRxToken, VirtioTxToken};
+pub use crate::net_smoltcp::{
+    EnaRxToken, EnaSmoltcp, EnaTxToken, MetalNetSmoltcp, MetalRxToken, MetalTxToken,
+    VirtioNetSmoltcp, VirtioRxToken, VirtioTxToken,
+};
 pub use crate::{
+    ena::{
+        AMAZON_PCI_VENDOR_ID, ENA_MAX_FRAME_LEN, ENA_PCI_DEVICE_ID_LLQ_PF,
+        ENA_PCI_DEVICE_ID_LLQ_VF, ENA_PCI_DEVICE_ID_PF, ENA_PCI_DEVICE_ID_VF, EnaDevice,
+        EnaDeviceAttributes, EnaError, EnaTxPlacement,
+    },
+    nvme::{
+        NVME_QUEUE_DEPTH, NvmeController, NvmeCqe, NvmeError, NvmeIoQueue, NvmeNamespaceInfo,
+        NvmeSqe, PCI_CLASS_MASS_STORAGE, PCI_PROGIF_NVME, PCI_SUBCLASS_NVM,
+    },
     pci::{
         EcamRegion, PciAddress, PciBar, PciConfigAccess, PciDeviceInfo, VIRTIO_PCI_VENDOR_ID,
         VirtioPciCap, VirtioPciCapType, enumerate_region, find_virtio_caps,
