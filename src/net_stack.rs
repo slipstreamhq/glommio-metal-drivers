@@ -204,6 +204,22 @@ impl Default for ConnTimeoutConfig {
     }
 }
 
+/// Default adaptive NAPI busy-poll window after network packet activity before
+/// arming MSI-X interrupts and halting (`250 µs`).
+///
+/// Eliminates KVM `HLT` VM-exits and MSI-X interrupt storms during active load
+/// bursts while dropping back to 0% idle CPU via `STI; HLT` when traffic stops.
+pub const DEFAULT_BUSY_POLL_WINDOW: Duration = Duration::from_micros(250);
+
+/// Configures a `smoltcp` TCP socket for low-latency server operation:
+/// disables Nagle's algorithm (`TCP_NODELAY`) and disables the 10 ms delayed
+/// ACK timer so small HTTP/RPC responses flush without artificial stalls.
+#[inline]
+pub fn configure_low_latency_tcp(sock: &mut smoltcp::socket::tcp::Socket<'_>) {
+    sock.set_nagle_enabled(false);
+    sock.set_ack_delay(None);
+}
+
 /// Configuration for [`MetalNetStack`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetStackConfig {
@@ -215,6 +231,9 @@ pub struct NetStackConfig {
     pub fallback_ipv4: Option<StaticFallbackIpv4>,
     /// Maximum sleep interval when running on a NIC without MSI-X interrupts.
     pub poll_fallback_interval: Duration,
+    /// Adaptive NAPI busy-poll window after observed RX/TX activity before
+    /// parking into MSI-X / `HLT`. Set to `Duration::ZERO` to park immediately.
+    pub busy_poll_window: Duration,
 }
 
 impl Default for NetStackConfig {
@@ -224,6 +243,7 @@ impl Default for NetStackConfig {
             irq_slot: 0,
             fallback_ipv4: Some(StaticFallbackIpv4::qemu_slirp()),
             poll_fallback_interval: Duration::from_millis(2),
+            busy_poll_window: DEFAULT_BUSY_POLL_WINDOW,
         }
     }
 }
@@ -237,6 +257,7 @@ impl NetStackConfig {
             irq_slot,
             fallback_ipv4: Some(StaticFallbackIpv4::qemu_slirp()),
             poll_fallback_interval: Duration::from_millis(2),
+            busy_poll_window: DEFAULT_BUSY_POLL_WINDOW,
         }
     }
 
@@ -251,6 +272,13 @@ impl NetStackConfig {
     #[inline]
     pub const fn with_poll_fallback_interval(mut self, interval: Duration) -> Self {
         self.poll_fallback_interval = interval;
+        self
+    }
+
+    /// Sets the adaptive NAPI busy-poll window after packet activity.
+    #[inline]
+    pub const fn with_busy_poll_window(mut self, window: Duration) -> Self {
+        self.busy_poll_window = window;
         self
     }
 }
@@ -418,6 +446,8 @@ pub struct MetalNetStack<'a> {
     irq_slot: u8,
     fallback_ipv4: Option<StaticFallbackIpv4>,
     poll_fallback_interval: Duration,
+    busy_poll_window_ns: u64,
+    last_activity_ns: u64,
     leased_ip: Option<Ipv4Cidr>,
     using_fallback: bool,
 }
@@ -465,6 +495,9 @@ impl<'a> MetalNetStack<'a> {
             irq_slot: config.irq_slot,
             fallback_ipv4: config.fallback_ipv4,
             poll_fallback_interval: config.poll_fallback_interval,
+            busy_poll_window_ns: u64::try_from(config.busy_poll_window.as_nanos())
+                .unwrap_or(u64::MAX),
+            last_activity_ns: 0,
             leased_ip: None,
             using_fallback: false,
         }
@@ -495,6 +528,9 @@ impl<'a> MetalNetStack<'a> {
             irq_slot,
             fallback_ipv4: None,
             poll_fallback_interval,
+            busy_poll_window_ns: u64::try_from(DEFAULT_BUSY_POLL_WINDOW.as_nanos())
+                .unwrap_or(u64::MAX),
+            last_activity_ns: 0,
             leased_ip: None,
             using_fallback: false,
         };
@@ -645,7 +681,8 @@ impl<'a> MetalNetStack<'a> {
     /// `smoltcp`, drives DHCPv4 (on primary Queue 0) or syncs [`SharedIpConfig`]
     /// (on secondary RSS queues), and activates optional static fallback.
     pub fn poll(&mut self) -> NetPollOutcome {
-        let uptime_ms = now().as_nanos() / 1_000_000;
+        let now_ns = now().as_nanos();
+        let uptime_ms = now_ns / 1_000_000;
         let ts = SmolInstant::from_millis(uptime_ms as i64);
 
         let mut ip_change = if self.dhcp_handle.is_none() {
@@ -654,9 +691,14 @@ impl<'a> MetalNetStack<'a> {
             None
         };
 
+        let rx_before = self.nic.rx_packets();
+        let tx_before = self.nic.tx_packets();
         self.nic.begin_batch();
         let activity = self.iface.poll(ts, &mut self.nic, &mut self.sockets);
         self.nic.commit_batch();
+        if self.nic.rx_packets() != rx_before || self.nic.tx_packets() != tx_before {
+            self.last_activity_ns = now_ns;
+        }
 
         if let Some(dhcp_h) = self.dhcp_handle {
             enum DhcpAction {
@@ -719,18 +761,25 @@ impl<'a> MetalNetStack<'a> {
     /// ring with a single coalesced TX doorbell write, returning
     /// `(uptime_ms, socket_changed)`.
     pub fn flush(&mut self) -> (u64, bool) {
-        let flush_ms = now().as_nanos() / 1_000_000;
+        let now_ns = now().as_nanos();
+        let flush_ms = now_ns / 1_000_000;
         let ts = SmolInstant::from_millis(flush_ms as i64);
+        let rx_before = self.nic.rx_packets();
+        let tx_before = self.nic.tx_packets();
         self.nic.begin_batch();
         let res = self.iface.poll(ts, &mut self.nic, &mut self.sockets);
         self.nic.commit_batch();
+        if self.nic.rx_packets() != rx_before || self.nic.tx_packets() != tx_before {
+            self.last_activity_ns = now_ns;
+        }
         (flush_ms, matches!(res, PollResult::SocketStateChanged))
     }
 
     /// Parks the calling [`glommio_metal_runtime::MetalExecutor`] until either:
     ///
-    /// - an MSI-X RX interrupt arrives on [`Self::irq_slot`] (zero-polling,
-    ///   sub-100 us wake latency),
+    /// - an immediate packet arrives during the adaptive NAPI [`NetStackConfig::busy_poll_window`]
+    ///   (avoiding KVM `HLT` VM-exits under active load),
+    /// - an MSI-X RX interrupt arrives on [`Self::irq_slot`] (zero-polling when idle),
     /// - `smoltcp`'s next internal retransmit/timer deadline expires, or
     /// - `max_budget` elapses.
     ///
@@ -738,7 +787,12 @@ impl<'a> MetalNetStack<'a> {
     /// when running on a NIC without MSI-X. Always disarms NIC RX interrupts
     /// via an RAII drop guard even if this future is cancelled.
     pub async fn wait_for_activity(&mut self, max_budget: Duration) {
-        let now_ms = now().as_nanos() / 1_000_000;
+        if self.nic.has_rx_pending() {
+            return;
+        }
+
+        let start_ns = now().as_nanos();
+        let now_ms = start_ns / 1_000_000;
         let ts = SmolInstant::from_millis(now_ms as i64);
         let mut budget = max_budget;
         if let Some(smol_delay) = self.iface.poll_delay(ts, &self.sockets) {
@@ -748,6 +802,40 @@ impl<'a> MetalNetStack<'a> {
         if budget.is_zero() {
             yield_now().await;
             return;
+        }
+
+        // Adaptive NAPI busy-poll window: if we observed packet activity recently,
+        // briefly spin-check the NIC RX ring before paying an MSI-X + `HLT` cycle.
+        if self.busy_poll_window_ns > 0 && self.last_activity_ns > 0 {
+            let since_act = start_ns.saturating_sub(self.last_activity_ns);
+            if since_act < self.busy_poll_window_ns {
+                let budget_ns = u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX);
+                let spin_ns = (self.busy_poll_window_ns - since_act).min(budget_ns);
+                let deadline_ns = start_ns.saturating_add(spin_ns);
+                let mut spins = 0u32;
+                while now().as_nanos() < deadline_ns {
+                    if self.nic.has_rx_pending() {
+                        return;
+                    }
+                    spins += 1;
+                    if spins.is_multiple_of(64) {
+                        // Let sibling local tasks (e.g. Core 0 PartitionActor) run if needed.
+                        if glommio_metal_runtime::need_preempt() {
+                            yield_now().await;
+                            return;
+                        }
+                    }
+                    core::hint::spin_loop();
+                }
+                if self.nic.has_rx_pending() {
+                    return;
+                }
+                let elapsed = Duration::from_nanos(now().as_nanos().saturating_sub(start_ns));
+                budget = budget.saturating_sub(elapsed);
+                if budget.is_zero() {
+                    return;
+                }
+            }
         }
 
         if self.nic.msix_enabled() {

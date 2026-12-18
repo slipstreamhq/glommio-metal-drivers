@@ -49,8 +49,9 @@ use crate::{
 /// claiming so larger UEFI boot disks and EBS root volumes stay untouched.
 pub const DEFAULT_MAX_SCRATCH_BLOCK_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Default number of 4 KiB DMA ring pages reserved for pipelined NVMe page I/O.
-pub const DEFAULT_NVME_DMA_PAGES: usize = 4;
+/// Default number of 4 KiB DMA ring pages reserved for pipelined NVMe page I/O
+/// (`32` pages = `128 KiB`, supporting full `QD=32` group-commit WAL batches).
+pub const DEFAULT_NVME_DMA_PAGES: usize = 32;
 
 /// Collects every non-zero 32-bit and 64-bit memory-mapped PCIe BAR `(base, size)`
 /// from `devices`.
@@ -263,6 +264,84 @@ impl MetalBlockDevice {
                 let mut page = [0u8; 4096];
                 page[..data.len()].copy_from_slice(data);
                 blk.write_sectors(start_sector, &page)?;
+                let _ = blk.flush();
+                Ok(())
+            }
+        }
+    }
+
+    /// Writes a batch of `(page_index, payload)` entries (each payload at most
+    /// 4096 bytes, zero-padded to a 4 KiB page) with group-commit pipelining
+    /// and a single durable device flush per DMA ring batch (up to `QD=32`
+    /// pages per single NVMe submission-queue doorbell ring).
+    pub fn write_pages_and_flush(&mut self, pages: &[(u64, &[u8])]) -> Result<(), MetalBlockError> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        let page_bytes = PAGE_SIZE_4K as usize;
+        let total_pages = self.page_count();
+        for &(page_idx, data) in pages {
+            if data.len() > page_bytes {
+                return Err(MetalBlockError::InvalidSize);
+            }
+            if page_idx >= total_pages {
+                return Err(MetalBlockError::OutOfBounds);
+            }
+        }
+
+        match self {
+            Self::Nvme {
+                queue,
+                namespace,
+                dma_virt,
+                dma_phys,
+                dma_pages,
+                dma_slot,
+                ..
+            } => {
+                let lbas_per_page = (page_bytes / namespace.lba_size) as u64;
+                // Reserve 1 SQ slot for the trailing FLUSH command.
+                let max_batch = (*dma_pages)
+                    .min(usize::from(queue.max_queue_depth().saturating_sub(1)))
+                    .max(1);
+
+                for chunk in pages.chunks(max_batch) {
+                    for (i, &(page_idx, data)) in chunk.iter().enumerate() {
+                        let start_lba = page_idx
+                            .checked_mul(lbas_per_page)
+                            .ok_or(MetalBlockError::OutOfBounds)?;
+                        if start_lba
+                            .checked_add(lbas_per_page)
+                            .is_none_or(|end| end > namespace.lba_count)
+                        {
+                            return Err(MetalBlockError::OutOfBounds);
+                        }
+                        let off = i * page_bytes;
+                        // SAFETY: Exclusive 4 KiB DMA page slot `i < dma_pages`.
+                        unsafe {
+                            let dst = dma_virt.as_ptr().add(off);
+                            ptr::write_bytes(dst, 0, page_bytes);
+                            ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+                        }
+                        let slot_phys = PhysAddr::new(dma_phys.as_u64() + off as u64);
+                        queue.enqueue_write_page_dma(start_lba, slot_phys, lbas_per_page as u16)?;
+                    }
+                    queue.enqueue_flush()?;
+                    let _ = queue.drain_all()?;
+                }
+                *dma_slot = 0;
+                Ok(())
+            }
+            Self::Virtio { blk, .. } => {
+                let mut page = [0u8; 4096];
+                for &(page_idx, data) in pages {
+                    let start_sector = page_idx
+                        .checked_mul(8)
+                        .ok_or(MetalBlockError::OutOfBounds)?;
+                    page.fill(0);
+                    page[..data.len()].copy_from_slice(data);
+                    blk.write_sectors(start_sector, &page)?;
+                }
                 let _ = blk.flush();
                 Ok(())
             }
