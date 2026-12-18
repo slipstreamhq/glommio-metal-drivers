@@ -33,6 +33,7 @@ use glommio_metal_hal::{
 #[cfg(feature = "smoltcp")]
 use crate::net_smoltcp::MetalNetSmoltcp;
 use crate::{
+    crash::NvmeCrashSink,
     ena::{EnaDevice, EnaTxPlacement},
     nvme::{NvmeController, NvmeError, NvmeIoQueue, NvmeNamespaceInfo},
     pci::{MsixRoute, PciBar, PciConfigAccess, PciDeviceInfo, find_msix_cap},
@@ -41,6 +42,7 @@ use crate::{
         MAX_IO_TOPOLOGY_QUEUES, resolve_io_topology,
     },
     virtio::{VirtioError, blk::VirtioBlk, net::VirtioNet, rng::VirtioRng},
+    watchdog::I6300esbWatchdog,
 };
 
 /// Default upper capacity cap (`32 MiB`) for automatic scratch/WAL block
@@ -348,6 +350,14 @@ pub struct ProbeConfig {
     /// single-queue NIC to [`crate::topology::ResolvedIoMode::SingleQueueDedicatedIo`].
     /// Defaults to [`DEFAULT_DEDICATED_IO_CORE_THRESHOLD`] (`8`).
     pub dedicated_io_core_threshold: usize,
+    /// Optional Intel `i6300esb` hardware watchdog heartbeat timeout in seconds.
+    /// When `Some(secs)` and an `8086:25AB` device is present, the watchdog is
+    /// automatically armed during probe. Defaults to `None`.
+    pub watchdog_heartbeat_secs: Option<u32>,
+    /// When `true` (default), requests at least 2 NVMe I/O queues when NVMe is
+    /// discovered and reserves one secondary queue + 4 KiB DMA page as a
+    /// zero-allocation, lock-free [`NvmeCrashSink`] on the final block page.
+    pub reserve_crash_nvme_queue: bool,
 }
 
 impl Default for ProbeConfig {
@@ -360,6 +370,8 @@ impl Default for ProbeConfig {
             nvme_dma_pages: DEFAULT_NVME_DMA_PAGES,
             initial_seed: 0x474C_4F4D_4D49_4F31,
             dedicated_io_core_threshold: DEFAULT_DEDICATED_IO_CORE_THRESHOLD,
+            watchdog_heartbeat_secs: None,
+            reserve_crash_nvme_queue: true,
         }
     }
 }
@@ -401,6 +413,22 @@ impl ProbeConfig {
         self
     }
 
+    /// Enables automatic Intel `i6300esb` hardware watchdog discovery and arming
+    /// with a two-stage reset timeout of `secs` (`1..=2046`).
+    #[inline]
+    pub const fn with_watchdog_heartbeat_secs(mut self, secs: u32) -> Self {
+        self.watchdog_heartbeat_secs = Some(secs);
+        self
+    }
+
+    /// Controls whether an extra NVMe queue is reserved as a dedicated lock-free
+    /// [`NvmeCrashSink`] (defaults to `true`).
+    #[inline]
+    pub const fn with_reserve_crash_nvme_queue(mut self, reserve: bool) -> Self {
+        self.reserve_crash_nvme_queue = reserve;
+        self
+    }
+
     #[inline]
     fn accepts_block_capacity(&self, bytes: u64) -> bool {
         bytes >= self.min_block_bytes && self.max_block_bytes.is_none_or(|max| bytes <= max)
@@ -424,6 +452,11 @@ pub struct MetalDevices {
     pub block: Option<MetalBlockDevice>,
     /// Additional lock-free NVMe I/O queues created beyond the primary queue in `block`.
     pub extra_nvme_queues: Vec<NvmeIoQueue>,
+    /// Optional dedicated zero-allocation NVMe crash-dump writer reserved on the
+    /// final 4 KiB page (`page_count - 1`) of `block`.
+    pub crash_sink: Option<NvmeCrashSink>,
+    /// Optional armed Intel `i6300esb` PCIe hardware watchdog timer.
+    pub watchdog: Option<I6300esbWatchdog>,
     /// Combined entropy seed derived from `initial_seed`, optional VirtIO-RNG,
     /// and the discovered NIC's MAC address.
     pub rng_entropy: u64,
@@ -496,8 +529,12 @@ impl MetalDevices {
 
         // Pass 3: Block storage (prefer PCIe NVMe over VirtIO-Blk, respecting capacity filter).
         // SAFETY: Caller guarantees mapped MMIO BARs.
-        let (block, extra_nvme_queues) =
+        let (block, extra_nvme_queues, crash_sink) =
             unsafe { Self::probe_block(access, devices, direct_map, pages, cfg, cfg.nvme_queues) };
+
+        // Pass 4: Optional Intel `i6300esb` hardware watchdog timer.
+        // SAFETY: Caller guarantees mapped MMIO BARs.
+        let watchdog = unsafe { Self::probe_watchdog(access, devices, direct_map, cfg) };
 
         Self {
             #[cfg(feature = "smoltcp")]
@@ -507,6 +544,8 @@ impl MetalDevices {
             topology: IoTopologyPlan::legacy_single_queue(cfg.net_msix, cfg.nvme_queues),
             block,
             extra_nvme_queues,
+            crash_sink,
+            watchdog,
             rng_entropy,
             rng_hardware_seeded,
             ena_tx_placement,
@@ -613,7 +652,7 @@ impl MetalDevices {
         let _ = &mut ena_tx_placement;
 
         // SAFETY: Caller guarantees mapped MMIO BARs.
-        let (block, extra_nvme_queues) = unsafe {
+        let (block, extra_nvme_queues, crash_sink) = unsafe {
             Self::probe_block(
                 access,
                 devices,
@@ -624,6 +663,9 @@ impl MetalDevices {
             )
         };
 
+        // SAFETY: Caller guarantees mapped MMIO BARs.
+        let watchdog = unsafe { Self::probe_watchdog(access, devices, direct_map, cfg) };
+
         Self {
             #[cfg(feature = "smoltcp")]
             nic,
@@ -632,6 +674,8 @@ impl MetalDevices {
             topology: plan,
             block,
             extra_nvme_queues,
+            crash_sink,
+            watchdog,
             rng_entropy,
             rng_hardware_seeded,
             ena_tx_placement,
@@ -726,6 +770,24 @@ impl MetalDevices {
         (None, Vec::new())
     }
 
+    unsafe fn probe_watchdog<A: PciConfigAccess>(
+        access: &A,
+        devices: &[PciDeviceInfo],
+        direct_map: DirectMapOffset,
+        cfg: ProbeConfig,
+    ) -> Option<I6300esbWatchdog> {
+        let secs = cfg.watchdog_heartbeat_secs?;
+        for dev in devices {
+            if I6300esbWatchdog::matches(dev) {
+                // SAFETY: Caller guarantees mapped BAR 0 MMIO.
+                if let Ok(wdt) = unsafe { I6300esbWatchdog::init(access, dev, direct_map, secs) } {
+                    return Some(wdt);
+                }
+            }
+        }
+        None
+    }
+
     unsafe fn probe_block<A: PciConfigAccess, P: PageProvider>(
         access: &A,
         devices: &[PciDeviceInfo],
@@ -733,10 +795,19 @@ impl MetalDevices {
         pages: &mut P,
         cfg: ProbeConfig,
         desired_nvme_queues: u16,
-    ) -> (Option<MetalBlockDevice>, Vec<NvmeIoQueue>) {
+    ) -> (
+        Option<MetalBlockDevice>,
+        Vec<NvmeIoQueue>,
+        Option<NvmeCrashSink>,
+    ) {
         let mut block: Option<MetalBlockDevice> = None;
         let mut extra_nvme_queues: Vec<NvmeIoQueue> = Vec::new();
-        let desired_queues = desired_nvme_queues.max(1);
+        let mut crash_sink: Option<NvmeCrashSink> = None;
+        let desired_queues = if cfg.reserve_crash_nvme_queue {
+            desired_nvme_queues.max(2)
+        } else {
+            desired_nvme_queues.max(1)
+        };
         let dma_pages = cfg.nvme_dma_pages.max(1);
 
         for dev in devices {
@@ -754,6 +825,15 @@ impl MetalDevices {
                         if let Some(primary) = qs.pop()
                             && let Some((dma_virt, dma_phys)) = pages.alloc_pages(dma_pages)
                         {
+                            if cfg.reserve_crash_nvme_queue
+                                && let Some(crash_q) = qs.pop()
+                                && let Some((crash_virt, crash_phys)) = pages.alloc_pages(1)
+                            {
+                                // SAFETY: Exclusively owned 4 KiB DMA page for `NvmeCrashSink`.
+                                crash_sink = unsafe {
+                                    NvmeCrashSink::new(crash_q, ns, crash_virt, crash_phys)
+                                };
+                            }
                             let label = format!(
                                 "PCIe NVMe ({}, {}q, QD={}, {} MiB WAL)",
                                 ctrl.serial_str(),
@@ -795,6 +875,6 @@ impl MetalDevices {
             }
         }
 
-        (block, extra_nvme_queues)
+        (block, extra_nvme_queues, crash_sink)
     }
 }

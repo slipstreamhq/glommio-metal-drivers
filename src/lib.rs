@@ -13,6 +13,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod crash;
 pub mod ena;
 #[cfg(feature = "smoltcp")]
 pub mod net_smoltcp;
@@ -27,6 +28,7 @@ mod tests;
 pub mod tls;
 pub mod topology;
 pub mod virtio;
+pub mod watchdog;
 
 #[cfg(feature = "smoltcp")]
 pub use crate::net_smoltcp::{
@@ -44,6 +46,11 @@ pub use crate::tls::{
     metal_crypto_provider, seed_metal_rng,
 };
 pub use crate::{
+    crash::{
+        CRASH_MAX_MSG_BYTES, CRASH_SECTOR_MAGIC, CRASH_SECTOR_VERSION, CrashDumpRecord,
+        CrashRecordKind, NvmeCrashSink, clear_crash_sector, crash_sector_page_index, crc32c,
+        read_crash_sector, write_crash_sector,
+    },
     ena::{
         AMAZON_PCI_VENDOR_ID, ENA_MAX_FRAME_LEN, ENA_PCI_DEVICE_ID_LLQ_PF,
         ENA_PCI_DEVICE_ID_LLQ_VF, ENA_PCI_DEVICE_ID_PF, ENA_PCI_DEVICE_ID_VF, EnaDevice,
@@ -74,6 +81,10 @@ pub use crate::{
         },
         queue::{DescBuf, MAX_QUEUE_SIZE, SplitVirtqueue},
         rng::VirtioRng,
+    },
+    watchdog::{
+        I6300ESB_MAX_HEARTBEAT_SECS, I6300ESB_MIN_HEARTBEAT_SECS, I6300ESB_PCI_DEVICE_ID,
+        I6300esbWatchdog, INTEL_PCI_VENDOR_ID, WatchdogError,
     },
 };
 

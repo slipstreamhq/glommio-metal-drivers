@@ -1007,3 +1007,114 @@ fn io_topology_policy_auto_selects_mq_sq_dedicated_and_sq_shared() {
     assert_eq!(one.mode, ResolvedIoMode::SingleQueueShared);
     assert_eq!(one.compute_core_indices, vec![0]);
 }
+
+#[test]
+fn crash_dump_record_crc32c_roundtrip_and_corruption_detection() {
+    use crate::{CrashDumpRecord, CrashRecordKind, crc32c};
+
+    // Standard Castagnoli CRC32C check vector ("123456789" -> 0xE306_9283).
+    assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+
+    let regs = [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        0xCAFE_BABE_DEAD_BEEF,
+    ];
+    let rec = CrashDumpRecord::new(
+        CrashRecordKind::CpuException,
+        14,
+        3,
+        0x03,
+        0x0000_0000_0040_1234,
+        0x0000_0000_0F00_FFE0,
+        0x202,
+        0x0000_0000_0050_0000,
+        0x5000,
+        42_123,
+        regs,
+        "#PF Page Fault [PRESENT WRITE KERNEL]",
+    );
+
+    let mut page = [0u8; 4096];
+    rec.encode_page(&mut page);
+    let decoded = CrashDumpRecord::decode_page(&page).expect("valid CRC32C crash page");
+    assert_eq!(decoded, rec);
+    assert_eq!(decoded.message(), "#PF Page Fault [PRESENT WRITE KERNEL]");
+
+    // Single-bit flip anywhere in the payload must fail CRC32C verification.
+    let mut corrupted = page;
+    corrupted[210] ^= 0x01;
+    assert!(CrashDumpRecord::decode_page(&corrupted).is_none());
+
+    // Zeroed blank disk page returns None.
+    assert!(CrashDumpRecord::decode_page(&[0u8; 4096]).is_none());
+}
+
+#[test]
+fn i6300esb_watchdog_arms_pets_and_disables_over_mock_pci_and_mmio() {
+    use glommio_metal_hal::addr::DirectMapOffset;
+
+    use crate::{
+        I6300ESB_PCI_DEVICE_ID, I6300esbWatchdog, INTEL_PCI_VENDOR_ID, PciAddress, PciBar,
+        PciConfigAccess, PciDeviceInfo,
+    };
+
+    let mock = MockPciSpace::new_virtio_blk();
+    let addr = PciAddress::new(0, 0, 2, 0);
+    let mut bar0_mem = vec![0u32; 16];
+    let bar0_addr = bar0_mem.as_mut_ptr().expose_provenance() as u64;
+    let mut dev = PciDeviceInfo {
+        addr,
+        vendor_id: INTEL_PCI_VENDOR_ID,
+        device_id: I6300ESB_PCI_DEVICE_ID,
+        class_code: 0x08,
+        subclass: 0x80,
+        prog_if: 0x00,
+        revision_id: 0,
+        header_type: 0,
+        bars: [None; 6],
+    };
+    dev.bars[0] = Some(PciBar::Memory {
+        base: PhysAddr::new(bar0_addr),
+        size: 16,
+        is_64bit: false,
+        prefetchable: false,
+    });
+    assert!(I6300esbWatchdog::matches(&dev));
+
+    let dm = DirectMapOffset::identity(1u64 << 47);
+    let mut wdt = unsafe { I6300esbWatchdog::init(&mock, &dev, dm, 10) }.expect("init i6300esb");
+    assert!(wdt.is_armed());
+    assert_eq!(wdt.heartbeat_secs(), 10);
+    assert_eq!(wdt.pet_count(), 0);
+
+    // PCI Command memory bit, CONFIG=0x0003 (1kHz, no IRQ), LOCK=0x02 (enabled in WDT mode).
+    assert_ne!(mock.read_u16(addr, 0x04).unwrap() & 0x02, 0);
+    assert_eq!(mock.read_u16(addr, 0x60).unwrap(), 0x0003);
+    assert_eq!((mock.read_u32(addr, 0x68).unwrap() & 0xFF) as u8, 0x02);
+    // PRELOAD1 & PRELOAD2 = 10 << 9 = 5120 (~5s each -> 10s total).
+    assert_eq!(bar0_mem[0], 5120);
+    assert_eq!(bar0_mem[1], 5120);
+    assert_eq!((bar0_mem[3] & 0xFFFF) as u16, 0x0300);
+
+    wdt.pet();
+    wdt.pet();
+    assert_eq!(wdt.pet_count(), 2);
+    assert_eq!((bar0_mem[3] & 0xFFFF) as u16, 0x0100);
+
+    wdt.disable(&mock);
+    assert!(!wdt.is_armed());
+    assert_eq!((mock.read_u32(addr, 0x68).unwrap() & 0xFF) as u8, 0x00);
+}
