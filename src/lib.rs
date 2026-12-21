@@ -14,6 +14,8 @@ extern crate alloc;
 extern crate std;
 
 pub mod crash;
+#[cfg(feature = "tls")]
+pub mod crypto_hw;
 pub mod ena;
 #[cfg(feature = "smoltcp")]
 pub mod net_smoltcp;
@@ -30,6 +32,11 @@ pub mod topology;
 pub mod virtio;
 pub mod watchdog;
 
+#[cfg(feature = "tls")]
+pub use crate::crypto_hw::{
+    HwAes128Gcm, HwChaCha20Poly1305, HwHmacSha256, HwSha256, metal_crypto_features,
+    refresh_crypto_features,
+};
 #[cfg(feature = "smoltcp")]
 pub use crate::net_smoltcp::{
     EnaRxToken, EnaSmoltcp, EnaTxToken, MetalNetSmoltcp, MetalRxToken, MetalTxToken,

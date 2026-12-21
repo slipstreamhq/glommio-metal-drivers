@@ -4,8 +4,13 @@
 //!
 //! ## Zero C Dependencies, Full RFC 8446 TLS 1.3
 //!
-//! - **Cipher suites**: `TLS13_CHACHA20_POLY1305_SHA256` (preferred for constant-time
-//!   software performance across QEMU/VMs/bare metal) and `TLS13_AES_128_GCM_SHA256`.
+//! - **Cipher suites**: Automatically prioritizes `TLS13_AES_128_GCM_SHA256`
+//!   when hardware AES + carry-less multiply (`AES-NI` + `PCLMULQDQ` on `x86_64`,
+//!   ARMv8 `AES` + `PMULL` on `aarch64`) is detected at runtime, or
+//!   `TLS13_CHACHA20_POLY1305_SHA256` (SIMD `AVX2`/`SSE2`/`NEON`) on CPUs
+//!   without hardware AES.
+//! - **Hashing & HMAC**: Hardware `SHA-NI` (`x86_64`) / ARMv8 `SHA2` (`aarch64`)
+//!   with transparent software fallback.
 //! - **Key exchange**: `X25519` (`x25519-dalek`) with small-order contributory
 //!   shared-secret rejection (`was_contributory()`).
 //! - **Signatures & certificates**: `Ed25519` (`ed25519-dalek`) supporting both
@@ -23,9 +28,6 @@ use core::{
     time::Duration,
 };
 
-use ::hmac::{Hmac as RustCryptoHmac, Mac as _};
-use aes_gcm::{Aes128Gcm, KeyInit as _};
-use chacha20poly1305::{ChaCha20Poly1305, aead::AeadInPlace as _};
 use ed25519_dalek::{Signer as _, VerifyingKey};
 use rustls::{
     CipherSuite, ConnectionTrafficSecrets, ContentType, Error, NamedGroup, PeerMisbehaved,
@@ -54,9 +56,10 @@ use rustls_pki_types::{
     AlgorithmIdentifier, CertificateDer, InvalidSignature, PrivateKeyDer, PrivatePkcs8KeyDer,
     SignatureVerificationAlgorithm, SubjectPublicKeyInfoDer, UnixTime, alg_id,
 };
-use sha2::{Digest as _, Sha256};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::Zeroize as _;
+
+use crate::crypto_hw::{HwAes128Gcm, HwChaCha20Poly1305, HwHmacSha256, HwSha256};
 
 const AEAD_TAG_LEN: usize = 16;
 const MAX_TLS_RX_BYTES: usize = 32 * 1024;
@@ -80,12 +83,12 @@ static RNG_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// MAC bytes) into the global bare-metal CSPRNG used by [`metal_crypto_provider`]
 /// and [`generate_self_signed_ed25519`].
 pub fn seed_metal_rng(entropy: &[u8]) {
-    let mut hasher = Sha256::new();
+    let mut hasher = HwSha256::new();
     hasher.update(b"glommio-metal-csprng-reseed-v1");
     for word in &RNG_KEY {
-        hasher.update(word.load(Ordering::Acquire).to_le_bytes());
+        hasher.update(&word.load(Ordering::Acquire).to_le_bytes());
     }
-    hasher.update(RNG_COUNTER.fetch_add(1, Ordering::AcqRel).to_le_bytes());
+    hasher.update(&RNG_COUNTER.fetch_add(1, Ordering::AcqRel).to_le_bytes());
     hasher.update(entropy);
     let mut digest = hasher.finalize();
     for (i, chunk) in digest.as_chunks::<8>().0.iter().enumerate() {
@@ -108,10 +111,10 @@ pub fn fill_metal_random(buf: &mut [u8]) {
     let blocks = buf.len().div_ceil(32) as u64;
     let base_ctr = RNG_COUNTER.fetch_add(blocks, Ordering::Relaxed);
     for (idx, chunk) in buf.chunks_mut(32).enumerate() {
-        let mut h = Sha256::new();
+        let mut h = HwSha256::new();
         h.update(b"glommio-metal-csprng-block-v1");
-        h.update(key);
-        h.update(base_ctr.wrapping_add(idx as u64).to_le_bytes());
+        h.update(&key);
+        h.update(&base_ctr.wrapping_add(idx as u64).to_le_bytes());
         let mut block = h.finalize();
         chunk.copy_from_slice(&block[..chunk.len()]);
         block.zeroize();
@@ -137,11 +140,11 @@ struct Sha256Hash;
 
 impl hash::Hash for Sha256Hash {
     fn start(&self) -> Box<dyn hash::Context> {
-        Box::new(Sha256Context(Sha256::new()))
+        Box::new(Sha256Context(HwSha256::new()))
     }
 
     fn hash(&self, data: &[u8]) -> hash::Output {
-        hash::Output::new(&Sha256::digest(data))
+        hash::Output::new(&HwSha256::digest(data))
     }
 
     fn output_len(&self) -> usize {
@@ -153,7 +156,7 @@ impl hash::Hash for Sha256Hash {
     }
 }
 
-struct Sha256Context(Sha256);
+struct Sha256Context(HwSha256);
 
 impl hash::Context for Sha256Context {
     fn fork_finish(&self) -> hash::Output {
@@ -177,10 +180,7 @@ struct HmacSha256;
 
 impl rustls_hmac::Hmac for HmacSha256 {
     fn with_key(&self, key: &[u8]) -> Box<dyn rustls_hmac::Key> {
-        Box::new(HmacSha256Key(
-            <RustCryptoHmac<Sha256> as ::hmac::Mac>::new_from_slice(key)
-                .expect("HMAC accepts any key length"),
-        ))
+        Box::new(HmacSha256Key(HwHmacSha256::new(key)))
     }
 
     fn hash_output_len(&self) -> usize {
@@ -188,17 +188,11 @@ impl rustls_hmac::Hmac for HmacSha256 {
     }
 }
 
-struct HmacSha256Key(RustCryptoHmac<Sha256>);
+struct HmacSha256Key(HwHmacSha256);
 
 impl rustls_hmac::Key for HmacSha256Key {
     fn sign_concat(&self, first: &[u8], middle: &[&[u8]], last: &[u8]) -> rustls_hmac::Tag {
-        let mut mac = self.0.clone();
-        mac.update(first);
-        for slice in middle {
-            mac.update(slice);
-        }
-        mac.update(last);
-        rustls_hmac::Tag::new(&mac.finalize().into_bytes())
+        rustls_hmac::Tag::new(&self.0.sign_concat(first, middle, last))
     }
 
     fn tag_len(&self) -> usize {
@@ -207,22 +201,24 @@ impl rustls_hmac::Key for HmacSha256Key {
 }
 
 // ---------------------------------------------------------------------------
-// TLS 1.3 AEADs: ChaCha20-Poly1305 & AES-128-GCM
+// TLS 1.3 AEADs: Hardware AES-128-GCM & SIMD ChaCha20-Poly1305
 // ---------------------------------------------------------------------------
 
 struct ChaCha20Poly1305Aead;
 
 impl Tls13AeadAlgorithm for ChaCha20Poly1305Aead {
     fn encrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageEncrypter> {
+        let key_arr: &[u8; 32] = key.as_ref().try_into().expect("32-byte ChaCha20 key");
         Box::new(ChaChaCrypter {
-            cipher: ChaCha20Poly1305::new_from_slice(key.as_ref()).expect("32-byte ChaCha20 key"),
+            cipher: HwChaCha20Poly1305::new(key_arr),
             iv,
         })
     }
 
     fn decrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageDecrypter> {
+        let key_arr: &[u8; 32] = key.as_ref().try_into().expect("32-byte ChaCha20 key");
         Box::new(ChaChaCrypter {
-            cipher: ChaCha20Poly1305::new_from_slice(key.as_ref()).expect("32-byte ChaCha20 key"),
+            cipher: HwChaCha20Poly1305::new(key_arr),
             iv,
         })
     }
@@ -241,7 +237,7 @@ impl Tls13AeadAlgorithm for ChaCha20Poly1305Aead {
 }
 
 struct ChaChaCrypter {
-    cipher: ChaCha20Poly1305,
+    cipher: HwChaCha20Poly1305,
     iv: Iv,
 }
 
@@ -252,20 +248,17 @@ impl MessageEncrypter for ChaChaCrypter {
         seq: u64,
     ) -> Result<OutboundOpaqueMessage, Error> {
         let total_len = self.encrypted_payload_len(msg.payload.len());
-        let mut buf = Vec::with_capacity(total_len);
-        msg.payload.copy_to_vec(&mut buf);
-        buf.push(u8::from(msg.typ));
+        let mut payload = PrefixedPayload::with_capacity(total_len);
+        payload.extend_from_chunks(&msg.payload);
+        payload.extend_from_slice(&[u8::from(msg.typ)]);
 
-        let nonce = chacha20poly1305::Nonce::from(Nonce::new(&self.iv, seq).0);
+        let nonce = Nonce::new(&self.iv, seq).0;
         let aad = make_tls13_aad(total_len);
         let tag = self
             .cipher
-            .encrypt_in_place_detached(&nonce, &aad, &mut buf)
-            .map_err(|_| Error::EncryptError)?;
-        buf.extend_from_slice(&tag);
+            .encrypt_in_place_detached(&nonce, &aad, payload.as_mut());
+        payload.extend_from_slice(&tag);
 
-        let mut payload = PrefixedPayload::with_capacity(buf.len());
-        payload.extend_from_slice(&buf);
         Ok(OutboundOpaqueMessage::new(
             ContentType::ApplicationData,
             ProtocolVersion::TLSv1_2,
@@ -288,14 +281,14 @@ impl MessageDecrypter for ChaChaCrypter {
         if payload.len() < AEAD_TAG_LEN {
             return Err(Error::DecryptError);
         }
-        let nonce = chacha20poly1305::Nonce::from(Nonce::new(&self.iv, seq).0);
+        let nonce = Nonce::new(&self.iv, seq).0;
         let aad = make_tls13_aad(payload.len());
         let ct_len = payload.len() - AEAD_TAG_LEN;
         let (ct, tag_slice) = payload.split_at_mut(ct_len);
-        let tag = chacha20poly1305::Tag::from_slice(tag_slice);
-        self.cipher
-            .decrypt_in_place_detached(&nonce, &aad, ct, tag)
-            .map_err(|_| Error::DecryptError)?;
+        let tag: &[u8; 16] = (&*tag_slice).try_into().map_err(|_| Error::DecryptError)?;
+        if !self.cipher.decrypt_in_place_detached(&nonce, &aad, ct, tag) {
+            return Err(Error::DecryptError);
+        }
         payload.truncate(ct_len);
         msg.into_tls13_unpadded_message()
     }
@@ -305,15 +298,17 @@ struct Aes128GcmAead;
 
 impl Tls13AeadAlgorithm for Aes128GcmAead {
     fn encrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageEncrypter> {
+        let key_arr: &[u8; 16] = key.as_ref().try_into().expect("16-byte AES-128 key");
         Box::new(Aes128GcmCrypter {
-            cipher: Aes128Gcm::new_from_slice(key.as_ref()).expect("16-byte AES-128 key"),
+            cipher: HwAes128Gcm::new(key_arr),
             iv,
         })
     }
 
     fn decrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageDecrypter> {
+        let key_arr: &[u8; 16] = key.as_ref().try_into().expect("16-byte AES-128 key");
         Box::new(Aes128GcmCrypter {
-            cipher: Aes128Gcm::new_from_slice(key.as_ref()).expect("16-byte AES-128 key"),
+            cipher: HwAes128Gcm::new(key_arr),
             iv,
         })
     }
@@ -332,7 +327,7 @@ impl Tls13AeadAlgorithm for Aes128GcmAead {
 }
 
 struct Aes128GcmCrypter {
-    cipher: Aes128Gcm,
+    cipher: HwAes128Gcm,
     iv: Iv,
 }
 
@@ -343,20 +338,17 @@ impl MessageEncrypter for Aes128GcmCrypter {
         seq: u64,
     ) -> Result<OutboundOpaqueMessage, Error> {
         let total_len = self.encrypted_payload_len(msg.payload.len());
-        let mut buf = Vec::with_capacity(total_len);
-        msg.payload.copy_to_vec(&mut buf);
-        buf.push(u8::from(msg.typ));
+        let mut payload = PrefixedPayload::with_capacity(total_len);
+        payload.extend_from_chunks(&msg.payload);
+        payload.extend_from_slice(&[u8::from(msg.typ)]);
 
-        let nonce = aes_gcm::Nonce::from(Nonce::new(&self.iv, seq).0);
+        let nonce = Nonce::new(&self.iv, seq).0;
         let aad = make_tls13_aad(total_len);
         let tag = self
             .cipher
-            .encrypt_in_place_detached(&nonce, &aad, &mut buf)
-            .map_err(|_| Error::EncryptError)?;
-        buf.extend_from_slice(&tag);
+            .encrypt_in_place_detached(&nonce, &aad, payload.as_mut());
+        payload.extend_from_slice(&tag);
 
-        let mut payload = PrefixedPayload::with_capacity(buf.len());
-        payload.extend_from_slice(&buf);
         Ok(OutboundOpaqueMessage::new(
             ContentType::ApplicationData,
             ProtocolVersion::TLSv1_2,
@@ -379,14 +371,14 @@ impl MessageDecrypter for Aes128GcmCrypter {
         if payload.len() < AEAD_TAG_LEN {
             return Err(Error::DecryptError);
         }
-        let nonce = aes_gcm::Nonce::from(Nonce::new(&self.iv, seq).0);
+        let nonce = Nonce::new(&self.iv, seq).0;
         let aad = make_tls13_aad(payload.len());
         let ct_len = payload.len() - AEAD_TAG_LEN;
         let (ct, tag_slice) = payload.split_at_mut(ct_len);
-        let tag = aes_gcm::Tag::from_slice(tag_slice);
-        self.cipher
-            .decrypt_in_place_detached(&nonce, &aad, ct, tag)
-            .map_err(|_| Error::DecryptError)?;
+        let tag: &[u8; 16] = (&*tag_slice).try_into().map_err(|_| Error::DecryptError)?;
+        if !self.cipher.decrypt_in_place_detached(&nonce, &aad, ct, tag) {
+            return Err(Error::DecryptError);
+        }
         payload.truncate(ct_len);
         msg.into_tls13_unpadded_message()
     }
@@ -795,11 +787,21 @@ pub fn generate_self_signed_ed25519(
 // ---------------------------------------------------------------------------
 
 /// Constructs the pure-Rust `#![no_std]` TLS 1.3 [`CryptoProvider`] backed by
-/// `TLS13_CHACHA20_POLY1305_SHA256`, `TLS13_AES_128_GCM_SHA256`, `X25519`,
-/// `Ed25519`, and the lock-free bare-metal CSPRNG.
+/// runtime-detected hardware crypto (`AES-NI`/`PCLMULQDQ`/`AVX2`/`SHA-NI` on
+/// `x86_64`, ARMv8 `AES`/`PMULL`/`SHA2` on `aarch64`), `X25519`, `Ed25519`,
+/// and the lock-free bare-metal CSPRNG.
+///
+/// Automatically prioritizes `TLS13_AES_128_GCM_SHA256` when hardware AES +
+/// carry-less multiply is present, or `TLS13_CHACHA20_POLY1305_SHA256` on CPUs
+/// without hardware AES.
 pub fn metal_crypto_provider() -> CryptoProvider {
+    let cipher_suites = if HwAes128Gcm::is_hardware_supported() {
+        vec![TLS13_AES_128_GCM_SHA256, TLS13_CHACHA20_POLY1305_SHA256]
+    } else {
+        vec![TLS13_CHACHA20_POLY1305_SHA256, TLS13_AES_128_GCM_SHA256]
+    };
     CryptoProvider {
-        cipher_suites: vec![TLS13_CHACHA20_POLY1305_SHA256, TLS13_AES_128_GCM_SHA256],
+        cipher_suites,
         kx_groups: vec![&X25519Group],
         signature_verification_algorithms: SUPPORTED_VERIFY_ALGS,
         secure_random: &MetalSecureRandom,

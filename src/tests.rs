@@ -905,6 +905,161 @@ fn pure_rust_no_std_tls13_handshake_x509_verification_and_data_exchange() {
     );
 }
 
+#[cfg(feature = "tls")]
+#[test]
+fn pure_rust_tls13_bulk_16k_both_aes128_gcm_and_chacha20_poly1305() {
+    use alloc::{sync::Arc, vec::Vec};
+    use rustls::{
+        ClientConfig, RootCertStore,
+        client::UnbufferedClientConnection,
+        unbuffered::{ConnectionState, EncodeError, EncryptError},
+        version::TLS13,
+    };
+    use rustls_pki_types::ServerName;
+
+    use crate::tls::{
+        MetalTimeProvider, MetalTlsSession, TLS13_AES_128_GCM_SHA256,
+        TLS13_CHACHA20_POLY1305_SHA256, build_tls13_server_config, generate_self_signed_ed25519,
+        metal_crypto_provider, seed_metal_rng,
+    };
+
+    seed_metal_rng(b"glommio-metal-drivers-bulk-cipher-test-2026");
+
+    fn test_unix_secs() -> u64 {
+        1_766_000_000
+    }
+
+    let (cert, key) = generate_self_signed_ed25519("metal.local", &[[127, 0, 0, 1]]);
+    let time_provider = Arc::new(MetalTimeProvider::new(test_unix_secs));
+    let server_cfg = build_tls13_server_config(
+        vec![cert.clone()],
+        key,
+        Arc::clone(&time_provider) as Arc<dyn rustls::time_provider::TimeProvider>,
+    )
+    .expect("build TLS 1.3 ServerConfig");
+
+    let bulk_payload: Vec<u8> = (0..16_384).map(|i| ((i * 37) ^ 0x5A) as u8).collect();
+
+    for (suite_name, suite) in [
+        ("TLS_AES_128_GCM_SHA256", TLS13_AES_128_GCM_SHA256),
+        (
+            "TLS_CHACHA20_POLY1305_SHA256",
+            TLS13_CHACHA20_POLY1305_SHA256,
+        ),
+    ] {
+        let mut server = MetalTlsSession::new(Arc::clone(&server_cfg)).expect("server session");
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.clone()).expect("root cert");
+
+        let mut client_provider = metal_crypto_provider();
+        client_provider.cipher_suites = vec![suite];
+        let client_cfg = Arc::new(
+            ClientConfig::builder_with_details(
+                Arc::new(client_provider),
+                Arc::clone(&time_provider) as Arc<dyn rustls::time_provider::TimeProvider>,
+            )
+            .with_protocol_versions(&[&TLS13])
+            .expect("TLS 1.3")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        );
+        let sni = ServerName::try_from("metal.local").expect("SNI");
+        let mut client =
+            UnbufferedClientConnection::new(client_cfg, sni).expect("client connection");
+
+        let mut c_rx = Vec::<u8>::new();
+        let mut c_plain_rx = Vec::<u8>::new();
+        let mut s_plain_rx = Vec::<u8>::new();
+        let mut client_sent_req = false;
+        let mut server_sent_resp = false;
+        let mut scratch = vec![0u8; 24_576];
+
+        for _ in 0..128 {
+            loop {
+                let st = client.process_tls_records(&mut c_rx);
+                let mut discard = st.discard;
+                let state = st.state.expect("client state");
+                let mut again = false;
+                match state {
+                    ConnectionState::EncodeTlsData(mut enc) => {
+                        let n = match enc.encode(&mut scratch) {
+                            Ok(n) => n,
+                            Err(EncodeError::InsufficientSize(req)) => {
+                                let mut big = vec![0u8; req.required_size];
+                                let n = enc.encode(&mut big).unwrap();
+                                server.feed_ciphertext(&big[..n]);
+                                0
+                            }
+                            Err(EncodeError::AlreadyEncoded) => 0,
+                        };
+                        if n > 0 {
+                            server.feed_ciphertext(&scratch[..n]);
+                        }
+                        again = true;
+                    }
+                    ConnectionState::TransmitTlsData(tx) => {
+                        tx.done();
+                        again = true;
+                    }
+                    ConnectionState::ReadTraffic(mut rt) => {
+                        while let Some(rec) = rt.next_record() {
+                            let rec = rec.expect("client decrypt");
+                            discard += rec.discard;
+                            c_plain_rx.extend_from_slice(rec.payload);
+                        }
+                        again = true;
+                    }
+                    ConnectionState::WriteTraffic(mut wt) if !client_sent_req => {
+                        client_sent_req = true;
+                        let n = match wt.encrypt(&bulk_payload[..4096], &mut scratch) {
+                            Ok(n) => n,
+                            Err(EncryptError::InsufficientSize(e)) => panic!("{e:?}"),
+                            Err(e) => panic!("{e:?}"),
+                        };
+                        server.feed_ciphertext(&scratch[..n]);
+                    }
+                    _ => {}
+                }
+                if discard > 0 {
+                    c_rx.drain(..discard);
+                    if !c_rx.is_empty() {
+                        again = true;
+                    }
+                }
+                if !again {
+                    break;
+                }
+            }
+
+            let s_status = server.poll(&mut s_plain_rx).expect("server poll");
+            if s_status.handshake_complete && !server_sent_resp && s_plain_rx.len() == 4096 {
+                server_sent_resp = true;
+                server.queue_plaintext(&bulk_payload);
+                server.queue_close_notify();
+                let _ = server.poll(&mut s_plain_rx).expect("server encrypt bulk");
+            }
+            let pending = server.pending_ciphertext().to_vec();
+            if !pending.is_empty() {
+                c_rx.extend_from_slice(&pending);
+                server.consume_ciphertext(pending.len());
+            }
+            if c_plain_rx.len() == bulk_payload.len() {
+                break;
+            }
+        }
+
+        assert_eq!(
+            s_plain_rx.as_slice(),
+            &bulk_payload[..4096],
+            "server rx mismatch for {suite_name}"
+        );
+        assert_eq!(
+            c_plain_rx, bulk_payload,
+            "client 16 KiB bulk rx mismatch for {suite_name}"
+        );
+    }
+}
+
 #[test]
 fn io_topology_policy_auto_selects_mq_sq_dedicated_and_sq_shared() {
     use alloc::vec::Vec;
