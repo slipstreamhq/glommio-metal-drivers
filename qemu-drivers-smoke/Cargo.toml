@@ -10,10 +10,11 @@ publish      = false
 actor-core = { version = "0.2.2", default-features = false }
 glommio-core = { git = "https://github.com/glommio/glommio.git", rev = "689063b8", default-features = false }
 glommio-metal-drivers = { path = ".." }
-glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "c1ded1a", default-features = false, features = ["alloc"] }
-glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "30c1c55" }
-glommio-metal-shardheap = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "c1ded1a" }
+glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "61eee39", default-features = false, features = ["alloc"] }
+glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "b1ea149" }
+glommio-metal-shardheap = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "61eee39" }
 journal-core = { version = "0.1.1", default-features = false }
+smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp"] }
 
 [profile.dev]
 panic = "abort"

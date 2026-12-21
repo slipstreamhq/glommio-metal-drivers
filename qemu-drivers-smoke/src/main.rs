@@ -22,13 +22,8 @@ use actor_core::{
     local_mailbox, run_actor_with_handles,
 };
 use glommio_metal_drivers::{
-    EcamRegion, MetalNetSmoltcp, MsixRoute, NvmeController, VirtioBlk, VirtioNet, VirtioRng,
-    smoltcp::{
-        iface::{Config as IfaceConfig, Interface, PollResult, SocketSet},
-        socket::tcp::{self, State as TcpState},
-        time::Instant as SmolInstant,
-        wire::{EthernetAddress, IpAddress, IpCidr, Ipv4Address},
-    },
+    EcamRegion, MsixRoute, NvmeController, VirtioBlk, VirtioNet, VirtioNetTx, VirtioRng,
+    VirtioRxBuffer,
 };
 use glommio_metal_hal::{
     acpi::{parse_madt, parse_mcfg, parse_root_sdt_entries, parse_rsdp, parse_sdt_header},
@@ -55,6 +50,13 @@ use glommio_metal_shardheap::{
 use journal_core::{
     DEFAULT_MAX_FRAME_BYTES, RecoveryMode, encode_event_frame, encode_segment_header, scan_segment,
 };
+use smoltcp::{
+    iface::{Config as IfaceConfig, Interface, PollResult, SocketSet},
+    phy::{self, Device, DeviceCapabilities, Medium},
+    socket::tcp::{self, State as TcpState},
+    time::Instant as SmolInstant,
+    wire::{EthernetAddress, IpAddress, IpCidr, Ipv4Address},
+};
 
 #[global_allocator]
 static GLOBAL_ALLOC: ShardAlloc = ShardAlloc::new();
@@ -67,6 +69,53 @@ const WAL_DISK_SECTORS: u64 = 8192;
 static mut UEFI_MMAP_BUF: [u8; 32 * 1024] = [0u8; 32 * 1024];
 static mut FRAME_BITMAP: [u64; 2048] = [0u64; 2048];
 static BSP_PER_CPU: PerCpuBlock = PerCpuBlock::new(0, 0, 0);
+
+struct SmokeRxToken<'a>(VirtioRxBuffer<'a>);
+impl phy::RxToken for SmokeRxToken<'_> {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+        f(self.0.as_slice())
+    }
+}
+
+struct SmokeTxToken<'a>(&'a mut VirtioNetTx);
+impl phy::TxToken for SmokeTxToken<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        self.0.send_in_place(len, f)
+    }
+}
+
+struct VirtioSmoltcp(VirtioNet);
+impl VirtioSmoltcp {
+    fn has_rx_pending(&self) -> bool {
+        self.0.has_rx_pending()
+    }
+    fn arm_rx_irq(&self) {
+        self.0.arm_rx_irq();
+    }
+    fn disarm_rx_irq(&self) {
+        self.0.disarm_rx_irq();
+    }
+    fn tx_drops(&self) -> u64 {
+        self.0.tx_drops()
+    }
+}
+impl Device for VirtioSmoltcp {
+    type RxToken<'a> = SmokeRxToken<'a>;
+    type TxToken<'a> = SmokeTxToken<'a>;
+    fn receive(&mut self, _: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let (buf, tx) = self.0.receive_zero_copy()?;
+        Some((SmokeRxToken(buf), SmokeTxToken(tx)))
+    }
+    fn transmit(&mut self, _: SmolInstant) -> Option<Self::TxToken<'_>> {
+        self.0.transmit_handle().map(SmokeTxToken)
+    }
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut c = DeviceCapabilities::default();
+        c.medium = Medium::Ethernet;
+        c.max_transmission_unit = 1514;
+        c
+    }
+}
 
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
@@ -499,7 +548,7 @@ pub unsafe extern "efiapi" fn efi_main(
     // 7. Bring up `smoltcp` over `MetalNetSmoltcp::Virtio` and run a live `glommio-core` + `actor-core`
     //    HTTP/1.1 server on 10.0.2.15:8080 (QEMU SLIRP user-mode networking).
     let mac = net.mac_address();
-    let mut nic = MetalNetSmoltcp::Virtio(net);
+    let mut nic = VirtioSmoltcp(net);
     let mut iface_cfg = IfaceConfig::new(EthernetAddress(mac).into());
     iface_cfg.random_seed = u64::from_le_bytes(entropy[0..8].try_into().unwrap());
     let mut iface = Interface::new(iface_cfg, &mut nic, SmolInstant::from_millis(0));

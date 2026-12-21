@@ -30,11 +30,10 @@ use glommio_metal_hal::{
     slab::PageProvider,
 };
 
-#[cfg(feature = "smoltcp")]
-use crate::net_smoltcp::MetalNetSmoltcp;
 use crate::{
     crash::NvmeCrashSink,
     ena::{EnaDevice, EnaTxPlacement},
+    nic::MetalNic,
     nvme::{NvmeController, NvmeError, NvmeIoQueue, NvmeNamespaceInfo},
     pci::{MsixRoute, PciBar, PciConfigAccess, PciDeviceInfo, find_msix_cap},
     topology::{
@@ -707,12 +706,10 @@ impl ProbeConfig {
 #[derive(Debug)]
 pub struct MetalDevices {
     /// Auto-selected primary NIC (Queue 0; AWS ENA preferred over VirtIO-Net).
-    #[cfg(feature = "smoltcp")]
-    pub nic: Option<MetalNetSmoltcp>,
+    pub nic: Option<MetalNic>,
     /// Additional per-core NIC RX/TX queue pairs (`1..net_queue_count`) initialized
     /// when multi-queue RSS (`MultiQueuePerCore` or `PollMode`) is active.
-    #[cfg(feature = "smoltcp")]
-    pub extra_nics: Vec<MetalNetSmoltcp>,
+    pub extra_nics: Vec<MetalNic>,
     /// Active resolved I/O topology, MSI-X affinity plan, and compute-core layout.
     pub topology: IoTopologyPlan,
     /// Auto-selected scratch/WAL block volume (PCIe NVMe preferred over VirtIO-Blk).
@@ -766,8 +763,7 @@ impl MetalDevices {
         let mut ena_tx_placement = None;
 
         // Pass 2: Single-queue network interface (prefer AWS ENA over VirtIO-Net).
-        #[cfg(feature = "smoltcp")]
-        let nic: Option<MetalNetSmoltcp> = {
+        let nic: Option<MetalNic> = {
             let routes_buf;
             let routes: &[MsixRoute] = match cfg.net_msix {
                 Some(r) => {
@@ -791,8 +787,6 @@ impl MetalDevices {
             };
             primary
         };
-        #[cfg(not(feature = "smoltcp"))]
-        let _ = (&mut ena_tx_placement, &cfg.net_msix);
 
         // Pass 3: Block storage (prefer PCIe NVMe over VirtIO-Blk, respecting capacity filter).
         // SAFETY: Caller guarantees mapped MMIO BARs.
@@ -804,9 +798,7 @@ impl MetalDevices {
         let watchdog = unsafe { Self::probe_watchdog(access, devices, direct_map, cfg) };
 
         Self {
-            #[cfg(feature = "smoltcp")]
             nic,
-            #[cfg(feature = "smoltcp")]
             extra_nics: Vec::new(),
             topology: IoTopologyPlan::legacy_single_queue(cfg.net_msix, cfg.nvme_queues),
             block,
@@ -879,7 +871,6 @@ impl MetalDevices {
                 unsafe { VirtioNet::probe_max_queues(access, vnet_dev, direct_map) };
         }
 
-        #[cfg_attr(not(feature = "smoltcp"), allow(unused_mut))]
         let mut plan = resolve_io_topology(policy, &caps, &slot_to_vector);
 
         let mut rng_entropy = cfg.initial_seed ^ 0x474C_4F4D_4D49_4F31;
@@ -888,7 +879,6 @@ impl MetalDevices {
             unsafe { Self::probe_rng(access, devices, direct_map, pages, &mut rng_entropy) };
         let mut ena_tx_placement = None;
 
-        #[cfg(feature = "smoltcp")]
         let (nic, extra_nics) = {
             // SAFETY: Caller guarantees mapped MMIO BARs and valid IDT stubs for `slot_to_vector`.
             let (primary, extra) = unsafe {
@@ -915,8 +905,6 @@ impl MetalDevices {
             }
             (primary, extra)
         };
-        #[cfg(not(feature = "smoltcp"))]
-        let _ = &mut ena_tx_placement;
 
         // SAFETY: Caller guarantees mapped MMIO BARs.
         let (block, extra_nvme_queues, crash_sink) = unsafe {
@@ -934,9 +922,7 @@ impl MetalDevices {
         let watchdog = unsafe { Self::probe_watchdog(access, devices, direct_map, cfg) };
 
         Self {
-            #[cfg(feature = "smoltcp")]
             nic,
-            #[cfg(feature = "smoltcp")]
             extra_nics,
             topology: plan,
             block,
@@ -972,7 +958,6 @@ impl MetalDevices {
         seeded
     }
 
-    #[cfg(feature = "smoltcp")]
     #[allow(clippy::too_many_arguments)]
     unsafe fn probe_nic_queues<A: PciConfigAccess, P: PageProvider>(
         access: &A,
@@ -983,7 +968,7 @@ impl MetalDevices {
         msix_routes: &[MsixRoute],
         rng_entropy: &mut u64,
         ena_tx_placement: &mut Option<EnaTxPlacement>,
-    ) -> (Option<MetalNetSmoltcp>, Vec<MetalNetSmoltcp>) {
+    ) -> (Option<MetalNic>, Vec<MetalNic>) {
         for dev in devices {
             if EnaDevice::matches(dev) {
                 // SAFETY: Caller guarantees mapped MMIO BARs and valid MSI-X vectors.
@@ -1002,11 +987,8 @@ impl MetalDevices {
                     *rng_entropy ^= u64::from_le_bytes([
                         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0x5A, 0xA5,
                     ]);
-                    let extra = extra_pairs
-                        .into_iter()
-                        .map(MetalNetSmoltcp::EnaQueue)
-                        .collect();
-                    return (Some(MetalNetSmoltcp::Ena(ena)), extra);
+                    let extra = extra_pairs.into_iter().map(MetalNic::EnaQueue).collect();
+                    return (Some(MetalNic::Ena(ena)), extra);
                 }
             }
         }
@@ -1029,8 +1011,8 @@ impl MetalDevices {
                     *rng_entropy ^= u64::from_le_bytes([
                         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0x5A, 0xA5,
                     ]);
-                    let extra = queues.into_iter().map(MetalNetSmoltcp::Virtio).collect();
-                    return (Some(MetalNetSmoltcp::Virtio(primary)), extra);
+                    let extra = queues.into_iter().map(MetalNic::Virtio).collect();
+                    return (Some(MetalNic::Virtio(primary)), extra);
                 }
             }
         }

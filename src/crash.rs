@@ -10,6 +10,9 @@
 //! `#GP`, `#UD`, `#DF`) persist crash dumps with zero heap allocation and zero
 //! lock contention against the primary WAL queue.
 
+use alloc::{format, string::String};
+#[cfg(feature = "runtime")]
+use core::{cell::UnsafeCell, fmt::Write as _, sync::atomic::AtomicU64};
 use core::{
     ptr::{self, NonNull},
     sync::atomic::{AtomicBool, Ordering},
@@ -134,7 +137,7 @@ impl CrashDumpRecord {
 
     /// Converts a [`glommio_metal_runtime::CrashEvent`] into a serializable
     /// [`CrashDumpRecord`] with zero heap allocation.
-    #[cfg(feature = "metal-net")]
+    #[cfg(feature = "runtime")]
     pub fn from_runtime_event(ev: &glommio_metal_runtime::CrashEvent<'_>, uptime_ms: u64) -> Self {
         let kind = match ev.kind {
             glommio_metal_runtime::CrashKind::Panic => CrashRecordKind::Panic,
@@ -392,4 +395,99 @@ impl NvmeCrashSink {
         }
         self.queue.drain_all().is_ok()
     }
+}
+
+/// Formats an optional recovered [`CrashDumpRecord`] into a compact JSON
+/// payload suitable for HTTP/H3 diagnostics endpoints (`/api/last-crash`).
+pub fn format_crash_record_json(rec: Option<&CrashDumpRecord>) -> String {
+    match rec {
+        None => String::from("{\"recovered\":false}\n"),
+        Some(r) => {
+            let mut esc = String::with_capacity(r.message().len() + 16);
+            for ch in r.message().chars() {
+                match ch {
+                    '"' => esc.push_str("\\\""),
+                    '\\' => esc.push_str("\\\\"),
+                    '\n' => esc.push_str("\\n"),
+                    '\r' => {}
+                    c if (c as u32) < 0x20 => {}
+                    c => esc.push(c),
+                }
+            }
+            format!(
+                "{{\"recovered\":true,\"kind\":\"{}\",\"vector\":{},\"error_code\":{},\"apic_id\":{},\"rip\":\"{:#018x}\",\"rsp\":\"{:#018x}\",\"cr2\":\"{:#018x}\",\"cr3\":\"{:#018x}\",\"uptime_ms\":{},\"message\":\"{}\"}}\n",
+                r.kind.as_str(),
+                r.vector,
+                r.error_code,
+                r.apic_id,
+                r.rip,
+                r.rsp,
+                r.cr2,
+                r.cr3,
+                r.uptime_ms,
+                esc,
+            )
+        }
+    }
+}
+
+#[cfg(feature = "runtime")]
+struct CrashSinkSlot(UnsafeCell<Option<NvmeCrashSink>>);
+
+// SAFETY: Written once during single-threaded BSP setup before `CRASH_SINK_READY`
+// is published, and consumed at most once inside `glommio_metal_runtime::invoke_crash_hook`
+// which enforces single-core exclusivity via an atomic `CRASH_IN_PROGRESS` guard.
+#[cfg(feature = "runtime")]
+unsafe impl Sync for CrashSinkSlot {}
+
+#[cfg(feature = "runtime")]
+static GLOBAL_CRASH_SINK: CrashSinkSlot = CrashSinkSlot(UnsafeCell::new(None));
+#[cfg(feature = "runtime")]
+static CRASH_SINK_READY: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "runtime")]
+static CRASH_UPTIME_MS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "runtime")]
+fn global_nvme_crash_hook(ev: &glommio_metal_runtime::CrashEvent<'_>) {
+    if !CRASH_SINK_READY.load(Ordering::Acquire) {
+        return;
+    }
+    let uptime_ms = CRASH_UPTIME_MS.load(Ordering::Relaxed);
+    let rec = CrashDumpRecord::from_runtime_event(ev, uptime_ms);
+    // SAFETY: `invoke_crash_hook` guarantees single-entry execution and
+    // `CRASH_SINK_READY` guarantees BSP finished writing `GLOBAL_CRASH_SINK`.
+    let maybe_sink = unsafe { &mut *GLOBAL_CRASH_SINK.0.get() };
+    if let Some(sink) = maybe_sink.as_mut() {
+        let page = sink.crash_page_index();
+        let ok = sink.write_crash_record(&rec);
+        let mut s = glommio_metal_runtime::boot::MetalSerial::new();
+        let _ = writeln!(
+            s,
+            "[glommio-metal] crash dump persisted to NVMe page {page}: ok={ok}"
+        );
+    }
+}
+
+/// Updates the monotonic uptime timestamp (`ms`) recorded into any subsequent
+/// panic or CPU exception crash dump written by [`install_nvme_crash_hook`].
+#[cfg(feature = "runtime")]
+#[inline]
+pub fn update_crash_uptime_ms(uptime_ms: u64) {
+    CRASH_UPTIME_MS.store(uptime_ms, Ordering::Relaxed);
+}
+
+/// Registers a dedicated [`NvmeCrashSink`] as the global zero-allocation
+/// `glommio-metal-runtime` crash hook before launching AP cores.
+///
+/// Must be called at most once during single-threaded BSP initialization.
+#[cfg(feature = "runtime")]
+pub fn install_nvme_crash_hook(sink: Option<NvmeCrashSink>) {
+    if let Some(sink) = sink {
+        // SAFETY: Called once on BSP before `CRASH_SINK_READY` is published.
+        unsafe {
+            *GLOBAL_CRASH_SINK.0.get() = Some(sink);
+        }
+        CRASH_SINK_READY.store(true, Ordering::Release);
+    }
+    glommio_metal_runtime::set_crash_hook(global_nvme_crash_hook);
 }

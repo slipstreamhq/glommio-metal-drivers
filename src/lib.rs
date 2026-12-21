@@ -1,9 +1,14 @@
 //! # `glommio-metal-drivers`
 //!
-//! Pure-Rust `#![no_std]` + `alloc` PCIe ECAM enumeration, VirtIO 1.x modern
-//! drivers (`virtio-blk`, `virtio-net`, `virtio-rng`), PCIe NVMe 1.4+ storage
-//! with per-core lock-free queues, and AWS Nitro ENA networking with optional
-//! [`smoltcp`] integration for bare-metal Glommio unikernels.
+//! Pure-Rust `#![no_std]` + `alloc` Layer 2 bare-metal hardware drivers:
+//! PCIe ECAM enumeration & MSI-X routing, VirtIO 1.x modern drivers
+//! (`virtio-blk`, `virtio-net`, `virtio-rng`), PCIe NVMe 1.4+ per-core lock-free
+//! queues (`QD=256` + `FUA`), AWS Nitro ENA (`BAR 0` + LLQ `BAR 2`), Intel
+//! `i6300esb` hardware watchdog, automated I/O topology policy, and persistent
+//! NVMe CRC32C crash-dump sector.
+//!
+//! Layer 3 networking (`smoltcp`), hardware TLS 1.3 / QUIC crypto kernels, and
+//! HTTP/WS/HTTP3 servers live in `glommio-metal-net`.
 
 #![no_std]
 #![warn(missing_docs, missing_debug_implementations)]
@@ -14,61 +19,31 @@ extern crate alloc;
 extern crate std;
 
 pub mod crash;
-#[cfg(feature = "tls")]
-pub mod crypto_hw;
 pub mod ena;
-#[cfg(feature = "smoltcp")]
-pub mod net_smoltcp;
-#[cfg(feature = "metal-net")]
-pub mod net_stack;
+pub mod nic;
 pub mod nvme;
 pub mod pci;
 pub mod probe;
-#[cfg(feature = "quic")]
-pub mod quic_net;
 #[cfg(test)]
 mod tests;
-#[cfg(feature = "tls")]
-pub mod tls;
 pub mod topology;
 pub mod virtio;
 pub mod watchdog;
 
-#[cfg(feature = "tls")]
-pub use crate::crypto_hw::{
-    HwAes128Ecb, HwAes128Gcm, HwChaCha20Hp, HwChaCha20Poly1305, HwHmacSha256, HwSha256,
-    metal_crypto_features, refresh_crypto_features,
-};
-#[cfg(feature = "smoltcp")]
-pub use crate::net_smoltcp::{
-    EnaRxToken, EnaSmoltcp, EnaTxToken, MetalNetSmoltcp, MetalRxToken, MetalTxToken,
-    VirtioNetSmoltcp, VirtioRxToken, VirtioTxToken,
-};
-#[cfg(feature = "metal-net")]
-pub use crate::net_stack::{
-    ConnTimeoutConfig, DEFAULT_BUSY_POLL_WINDOW, DEFAULT_UDP_DATAGRAM_BYTES, IpChange,
-    MetalNetPool, MetalNetStack, MetalNetWorkerSpec, MetalUdpSocket, NetPollOutcome,
-    NetStackConfig, SharedIpConfig, StaticFallbackIpv4, configure_low_latency_tcp,
-};
-#[cfg(feature = "quic")]
-pub use crate::quic_net::{MetalQuicCryptoProvider, MetalQuicEndpoint};
-#[cfg(feature = "tls")]
-pub use crate::tls::{
-    MetalTimeProvider, MetalTlsSession, TLS13_AES_128_GCM_SHA256, TLS13_CHACHA20_POLY1305_SHA256,
-    TlsPollStatus, build_tls13_server_config, fill_metal_random, generate_self_signed_ed25519,
-    metal_crypto_provider, seed_metal_rng,
-};
+#[cfg(feature = "runtime")]
+pub use crate::crash::{install_nvme_crash_hook, update_crash_uptime_ms};
 pub use crate::{
     crash::{
         CRASH_MAX_MSG_BYTES, CRASH_SECTOR_MAGIC, CRASH_SECTOR_VERSION, CrashDumpRecord,
         CrashRecordKind, NvmeCrashSink, clear_crash_sector, crash_sector_page_index, crc32c,
-        read_crash_sector, write_crash_sector,
+        format_crash_record_json, read_crash_sector, write_crash_sector,
     },
     ena::{
         AMAZON_PCI_VENDOR_ID, ENA_MAX_FRAME_LEN, ENA_PCI_DEVICE_ID_LLQ_PF,
         ENA_PCI_DEVICE_ID_LLQ_VF, ENA_PCI_DEVICE_ID_PF, ENA_PCI_DEVICE_ID_VF, EnaDevice,
         EnaDeviceAttributes, EnaError, EnaQueuePair, EnaRx, EnaRxBuffer, EnaTx, EnaTxPlacement,
     },
+    nic::MetalNic,
     nvme::{
         NVM_RW_FUA, NVME_IO_QUEUE_DEPTH, NVME_QUEUE_DEPTH, NvmeCompletion, NvmeController, NvmeCqe,
         NvmeError, NvmeIoQueue, NvmeNamespaceInfo, NvmeSqe, PCI_CLASS_MASS_STORAGE,
@@ -103,13 +78,5 @@ pub use crate::{
 };
 
 pub use glommio_metal_hal;
-#[cfg(feature = "metal-net")]
+#[cfg(feature = "runtime")]
 pub use glommio_metal_runtime;
-#[cfg(feature = "quic")]
-pub use quic_core;
-#[cfg(feature = "tls")]
-pub use rustls;
-#[cfg(feature = "tls")]
-pub use rustls_pki_types;
-#[cfg(feature = "smoltcp")]
-pub use smoltcp;

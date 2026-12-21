@@ -4,41 +4,15 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
 license = "Apache-2.0 OR MIT"
-description = "Pure-Rust no_std + alloc PCIe ECAM, VirtIO 1.x, PCIe NVMe, and AWS ENA drivers with smoltcp integration for bare-metal Glommio"
+description = "Pure-Rust no_std + alloc Layer 2 bare-metal PCIe ECAM, VirtIO 1.x, PCIe NVMe, AWS ENA, i6300esb watchdog, and NVMe crash-sector drivers for Glommio"
 repository = "https://github.com/slipstreamhq/glommio-metal-drivers"
 keywords = ["no-std", "bare-metal", "nvme", "ena", "virtio"]
-categories = ["no-std", "hardware-support", "network-programming"]
+categories = ["no-std", "hardware-support", "os"]
 
 [features]
-default = ["smoltcp"]
-smoltcp = ["dep:smoltcp"]
-metal-net = [
-    "smoltcp",
-    "smoltcp/proto-dhcpv4",
-    "smoltcp/socket-dhcpv4",
-    "dep:glommio-metal-runtime",
-]
-tls = [
-    "dep:rustls",
-    "dep:rustls-pki-types",
-    "dep:x25519-dalek",
-    "dep:ed25519-dalek",
-    "dep:zeroize",
-]
-quic = ["tls", "metal-net", "dep:quic-core"]
+default = []
+runtime = ["dep:glommio-metal-runtime"]
 
 [dependencies]
-ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"], optional = true }
 glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "61eee39", default-features = false, features = ["alloc"] }
-glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "1b6859b", default-features = false, optional = true }
-quic-core = { git = "https://github.com/slipstreamhq/quic-core.git", rev = "feb76d0", default-features = false, features = ["h3"], optional = true }
-rustls = { version = "0.23", default-features = false, optional = true }
-rustls-pki-types = { version = "1.12", default-features = false, features = ["alloc"], optional = true }
-smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp"], optional = true }
-x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"], optional = true }
-zeroize = { version = "1.8", default-features = false, optional = true }
-
-[dev-dependencies]
-aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
-chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
-sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
+glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "b1ea149", default-features = false, optional = true }
