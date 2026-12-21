@@ -106,6 +106,11 @@ pub(crate) fn prepare_virtio_tx_csum_hdr(frame: &mut [u8]) -> [u8; VIRTIO_NET_HD
     hdr
 }
 
+/// Number of RX descriptor refills accumulated before ringing the RX MMIO
+/// doorbell under steady-state load (the 128-slot RX ring already has `avail.idx`
+/// published in guest RAM with a release fence on every refill).
+const RX_REFILL_DOORBELL_THRESHOLD: u16 = 16;
+
 /// Disjoint RX ring and pre-posted DMA buffer pool for [`VirtioNet`].
 #[derive(Debug)]
 pub struct VirtioNetRx {
@@ -114,7 +119,7 @@ pub struct VirtioNetRx {
     rx_pool_phys: PhysAddr,
     rx_slot_by_desc: [u16; MAX_QUEUE_SIZE as usize],
     defer_doorbell: bool,
-    doorbell_dirty: bool,
+    rx_refills_pending: u16,
     doorbell_rings: u64,
     rx_packets: u64,
 }
@@ -143,18 +148,28 @@ impl VirtioNetRx {
 
     #[inline]
     fn notify_or_defer(&mut self) {
-        if self.defer_doorbell {
-            self.doorbell_dirty = true;
-        } else {
+        self.rx_refills_pending = self.rx_refills_pending.saturating_add(1);
+        if !self.defer_doorbell {
+            self.flush_doorbell();
+        }
+    }
+
+    #[inline]
+    fn flush_doorbell(&mut self) {
+        let low_water = self.rxq.free_count() >= usize::from(self.rxq.size()) / 4;
+        if self.rx_refills_pending >= RX_REFILL_DOORBELL_THRESHOLD
+            || (self.rx_refills_pending > 0 && low_water)
+        {
+            self.rx_refills_pending = 0;
             self.rxq.notify();
             self.doorbell_rings = self.doorbell_rings.saturating_add(1);
         }
     }
 
     #[inline]
-    fn flush_doorbell(&mut self) {
-        if self.doorbell_dirty {
-            self.doorbell_dirty = false;
+    fn flush_doorbell_force(&mut self) {
+        if self.rx_refills_pending > 0 {
+            self.rx_refills_pending = 0;
             self.rxq.notify();
             self.doorbell_rings = self.doorbell_rings.saturating_add(1);
         }
@@ -201,7 +216,7 @@ impl VirtioNetRx {
             rx_pool_phys,
             rx_slot_by_desc: [0; MAX_QUEUE_SIZE as usize],
             defer_doorbell: false,
-            doorbell_dirty: false,
+            rx_refills_pending: 0,
             doorbell_rings: 0,
             rx_packets: 0,
         };
@@ -209,6 +224,16 @@ impl VirtioNetRx {
             rx.post_rx_slot(slot).expect("pre-post test RX slot");
         }
         rx
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn doorbell_rings_for_test(&self) -> u64 {
+        self.doorbell_rings
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush_doorbell_force_for_test(&mut self) {
+        self.flush_doorbell_force();
     }
 }
 
@@ -667,7 +692,7 @@ impl VirtioNet {
                     rx_pool_phys,
                     rx_slot_by_desc: [0; MAX_QUEUE_SIZE as usize],
                     defer_doorbell: false,
-                    doorbell_dirty: false,
+                    rx_refills_pending: 0,
                     doorbell_rings: 0,
                     rx_packets: 0,
                 },
@@ -857,6 +882,13 @@ impl VirtioNet {
         self.tx.defer_doorbell = false;
         self.rx.flush_doorbell();
         self.tx.flush_doorbell();
+    }
+
+    /// Force-rings the RX MMIO doorbell if any lazy RX buffer refills have not
+    /// yet been notified (typically called right before parking on MSI-X `HLT`).
+    #[inline]
+    pub fn flush_rx_doorbell(&mut self) {
+        self.rx.flush_doorbell_force();
     }
 
     /// Reclaims any completed TX DMA buffers back to the free pool.

@@ -425,6 +425,15 @@ impl MetalNetSmoltcp {
             Self::EnaQueue(n) => n.commit_batch(),
         }
     }
+
+    /// Force-rings the RX MMIO doorbell if any lazy RX refills are pending
+    /// (called before parking on MSI-X `HLT`).
+    #[inline]
+    pub fn flush_rx_doorbell(&mut self) {
+        if let Self::Virtio(n) = self {
+            n.flush_rx_doorbell();
+        }
+    }
 }
 
 /// Zero-copy RX Ethernet frame token for [`MetalNetSmoltcp`].

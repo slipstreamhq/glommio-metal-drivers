@@ -29,7 +29,10 @@ use glommio_metal_runtime::{
     device_irq_count, now, sleep, timeout, wait_for_device_irq, yield_now,
 };
 use smoltcp::{
-    iface::{Config as IfaceConfig, Interface, PollResult, SocketHandle, SocketSet},
+    iface::{
+        Config as IfaceConfig, Interface, PollIngressSingleResult, PollResult, SocketHandle,
+        SocketSet,
+    },
     socket::{
         dhcpv4::{self, Event as DhcpEvent},
         udp::{
@@ -45,6 +48,15 @@ use crate::{net_smoltcp::MetalNetSmoltcp, topology::IoTopologyPlan};
 
 /// Default per-datagram buffer budget used by [`MetalUdpSocket::bind`].
 pub const DEFAULT_UDP_DATAGRAM_BYTES: usize = 1536;
+
+/// Maximum Ethernet frames drained per [`MetalNetStack::poll_ingress`] pass so
+/// heavy RX bursts interleave cleanly with application reads and TX replies.
+const MAX_INGRESS_BURST: usize = 64;
+
+/// Maximum `smoltcp` egress passes per [`MetalNetStack::flush_egress`] call so
+/// multi-datagram UDP bursts and multi-segment TCP/TLS responses drain in one
+/// coalesced TX doorbell write.
+const MAX_EGRESS_BURST: usize = 64;
 
 /// Lock-free single-writer / multi-reader IPv4 configuration shared between
 /// Core 0's DHCPv4/primary [`MetalNetStack`] and secondary per-core RSS
@@ -482,7 +494,7 @@ impl<'a> MetalNetStack<'a> {
         let mac = nic.mac_address();
         let mut iface_cfg = IfaceConfig::new(EthernetAddress(mac).into());
         iface_cfg.random_seed = config.random_seed;
-        let iface = Interface::new(iface_cfg, &mut nic, SmolInstant::from_millis(0));
+        let iface = Interface::new(iface_cfg, &mut nic, SmolInstant::from_micros(0));
         let mut sockets = SocketSet::new(vec![]);
         let dhcp_handle = Some(sockets.add(dhcpv4::Socket::new()));
         Self {
@@ -516,7 +528,7 @@ impl<'a> MetalNetStack<'a> {
         let mac = nic.mac_address();
         let mut iface_cfg = IfaceConfig::new(EthernetAddress(mac).into());
         iface_cfg.random_seed = random_seed;
-        let iface = Interface::new(iface_cfg, &mut nic, SmolInstant::from_millis(0));
+        let iface = Interface::new(iface_cfg, &mut nic, SmolInstant::from_micros(0));
         let sockets = SocketSet::new(vec![]);
         let mut stack = Self {
             nic,
@@ -624,6 +636,12 @@ impl<'a> MetalNetStack<'a> {
         self.nic.doorbell_rings()
     }
 
+    /// Returns `true` if the NIC RX ring currently has at least one pending packet.
+    #[inline]
+    pub fn has_rx_pending(&self) -> bool {
+        self.nic.has_rx_pending()
+    }
+
     /// Currently active IPv4 address (either DHCPv4 lease or static fallback).
     #[inline]
     pub const fn leased_ip(&self) -> Option<Ipv4Cidr> {
@@ -677,28 +695,12 @@ impl<'a> MetalNetStack<'a> {
         }
     }
 
-    /// Polls the NIC using SPDK-style RX/TX doorbell coalescing, advances
-    /// `smoltcp`, drives DHCPv4 (on primary Queue 0) or syncs [`SharedIpConfig`]
-    /// (on secondary RSS queues), and activates optional static fallback.
-    pub fn poll(&mut self) -> NetPollOutcome {
-        let now_ns = now().as_nanos();
-        let uptime_ms = now_ns / 1_000_000;
-        let ts = SmolInstant::from_millis(uptime_ms as i64);
-
+    fn advance_ip_config(&mut self, uptime_ms: u64) -> Option<IpChange> {
         let mut ip_change = if self.dhcp_handle.is_none() {
             self.sync_secondary_ip()
         } else {
             None
         };
-
-        let rx_before = self.nic.rx_packets();
-        let tx_before = self.nic.tx_packets();
-        self.nic.begin_batch();
-        let activity = self.iface.poll(ts, &mut self.nic, &mut self.sockets);
-        self.nic.commit_batch();
-        if self.nic.rx_packets() != rx_before || self.nic.tx_packets() != tx_before {
-            self.last_activity_ns = now_ns;
-        }
 
         if let Some(dhcp_h) = self.dhcp_handle {
             enum DhcpAction {
@@ -750,6 +752,29 @@ impl<'a> MetalNetStack<'a> {
             }
         }
 
+        ip_change
+    }
+
+    /// Polls the NIC using SPDK-style RX/TX doorbell coalescing, advances
+    /// `smoltcp` (both ingress and egress with microsecond timer precision),
+    /// drives DHCPv4 (on primary Queue 0) or syncs [`SharedIpConfig`] (on
+    /// secondary RSS queues), and activates optional static fallback.
+    pub fn poll(&mut self) -> NetPollOutcome {
+        let now_ns = now().as_nanos();
+        let uptime_ms = now_ns / 1_000_000;
+        let ts = SmolInstant::from_micros((now_ns / 1_000) as i64);
+
+        let rx_before = self.nic.rx_packets();
+        let tx_before = self.nic.tx_packets();
+        self.nic.begin_batch();
+        let activity = self.iface.poll(ts, &mut self.nic, &mut self.sockets);
+        self.nic.commit_batch();
+        if self.nic.rx_packets() != rx_before || self.nic.tx_packets() != tx_before {
+            self.last_activity_ns = now_ns;
+        }
+
+        let ip_change = self.advance_ip_config(uptime_ms);
+
         NetPollOutcome {
             uptime_ms,
             socket_changed: matches!(activity, PollResult::SocketStateChanged),
@@ -757,13 +782,52 @@ impl<'a> MetalNetStack<'a> {
         }
     }
 
+    /// Single-pass ingress half of the reactor loop: drains up to 64 inbound
+    /// Ethernet frames into `smoltcp` sockets with microsecond timestamps and
+    /// advances DHCPv4 / [`SharedIpConfig`], **without** running socket egress.
+    ///
+    /// Pair with [`Self::flush_egress`] after application handlers queue replies
+    /// so TCP ACKs piggyback directly onto response segments and NIC doorbells
+    /// are not rung twice per request.
+    pub fn poll_ingress(&mut self) -> NetPollOutcome {
+        let now_ns = now().as_nanos();
+        let uptime_ms = now_ns / 1_000_000;
+        let ts = SmolInstant::from_micros((now_ns / 1_000) as i64);
+
+        let rx_before = self.nic.rx_packets();
+        let tx_before = self.nic.tx_packets();
+        let mut socket_changed = false;
+        self.nic.begin_batch();
+        for _ in 0..MAX_INGRESS_BURST {
+            match self
+                .iface
+                .poll_ingress_single(ts, &mut self.nic, &mut self.sockets)
+            {
+                PollIngressSingleResult::None => break,
+                PollIngressSingleResult::PacketProcessed => {}
+                PollIngressSingleResult::SocketStateChanged => socket_changed = true,
+            }
+        }
+        self.nic.commit_batch();
+        if self.nic.rx_packets() != rx_before || self.nic.tx_packets() != tx_before {
+            self.last_activity_ns = now_ns;
+        }
+
+        let ip_change = self.advance_ip_config(uptime_ms);
+
+        NetPollOutcome {
+            uptime_ms,
+            socket_changed,
+            ip_change,
+        }
+    }
+
     /// Immediately flushes queued outbound TCP/UDP frames onto the NIC DMA TX
-    /// ring with a single coalesced TX doorbell write, returning
-    /// `(uptime_ms, socket_changed)`.
+    /// ring (running both ingress and egress), returning `(uptime_ms, socket_changed)`.
     pub fn flush(&mut self) -> (u64, bool) {
         let now_ns = now().as_nanos();
         let flush_ms = now_ns / 1_000_000;
-        let ts = SmolInstant::from_millis(flush_ms as i64);
+        let ts = SmolInstant::from_micros((now_ns / 1_000) as i64);
         let rx_before = self.nic.rx_packets();
         let tx_before = self.nic.tx_packets();
         self.nic.begin_batch();
@@ -775,10 +839,33 @@ impl<'a> MetalNetStack<'a> {
         (flush_ms, matches!(res, PollResult::SocketStateChanged))
     }
 
+    /// Single-pass egress half paired with [`Self::poll_ingress`]: drains all
+    /// queued TCP/UDP replies (piggybacking ACKs) and advances protocol timers
+    /// with a single coalesced TX MMIO doorbell write, without re-scanning RX.
+    pub fn flush_egress(&mut self) -> (u64, bool) {
+        let now_ns = now().as_nanos();
+        let flush_ms = now_ns / 1_000_000;
+        let ts = SmolInstant::from_micros((now_ns / 1_000) as i64);
+        let tx_before = self.nic.tx_packets();
+        let mut any_changed = false;
+        self.nic.begin_batch();
+        for _ in 0..MAX_EGRESS_BURST {
+            match self.iface.poll_egress(ts, &mut self.nic, &mut self.sockets) {
+                PollResult::None => break,
+                PollResult::SocketStateChanged => any_changed = true,
+            }
+        }
+        self.nic.commit_batch();
+        if self.nic.tx_packets() != tx_before {
+            self.last_activity_ns = now_ns;
+        }
+        (flush_ms, any_changed)
+    }
+
     /// Parks the calling [`glommio_metal_runtime::MetalExecutor`] until either:
     ///
     /// - an immediate packet arrives during the adaptive NAPI [`NetStackConfig::busy_poll_window`]
-    ///   (avoiding KVM `HLT` VM-exits under active load),
+    ///   (avoiding KVM `HLT` VM-exits and socket timer scans under active load),
     /// - an MSI-X RX interrupt arrives on [`Self::irq_slot`] (zero-polling when idle),
     /// - `smoltcp`'s next internal retransmit/timer deadline expires, or
     /// - `max_budget` elapses.
@@ -790,22 +877,16 @@ impl<'a> MetalNetStack<'a> {
         if self.nic.has_rx_pending() {
             return;
         }
-
-        let start_ns = now().as_nanos();
-        let now_ms = start_ns / 1_000_000;
-        let ts = SmolInstant::from_millis(now_ms as i64);
-        let mut budget = max_budget;
-        if let Some(smol_delay) = self.iface.poll_delay(ts, &self.sockets) {
-            budget = budget.min(Duration::from_micros(smol_delay.total_micros()));
-        }
-
-        if budget.is_zero() {
+        if max_budget.is_zero() {
             yield_now().await;
             return;
         }
 
-        // Adaptive NAPI busy-poll window: if we observed packet activity recently,
-        // briefly spin-check the NIC RX ring before paying an MSI-X + `HLT` cycle.
+        let start_ns = now().as_nanos();
+        let mut budget = max_budget;
+
+        // Adaptive NAPI busy-poll window: run before `iface.poll_delay` so active
+        // request bursts skip scanning all sockets on every poll iteration.
         if self.busy_poll_window_ns > 0 && self.last_activity_ns > 0 {
             let since_act = start_ns.saturating_sub(self.last_activity_ns);
             if since_act < self.busy_poll_window_ns {
@@ -818,14 +899,13 @@ impl<'a> MetalNetStack<'a> {
                         return;
                     }
                     spins += 1;
-                    if spins.is_multiple_of(64) {
-                        // Let sibling local tasks (e.g. Core 0 PartitionActor) run if needed.
-                        if glommio_metal_runtime::need_preempt() {
-                            yield_now().await;
-                            return;
-                        }
+                    if spins.is_multiple_of(64) && glommio_metal_runtime::need_preempt() {
+                        yield_now().await;
+                        return;
                     }
-                    core::hint::spin_loop();
+                    // Intentionally avoid `PAUSE` (`core::hint::spin_loop`) here:
+                    // we are waiting on host DMA (`used.idx`), not a guest spinlock,
+                    // and tight `PAUSE` loops trigger KVM PLE / SVM pause-filter VM-exits.
                 }
                 if self.nic.has_rx_pending() {
                     return;
@@ -837,6 +917,20 @@ impl<'a> MetalNetStack<'a> {
                 }
             }
         }
+
+        let after_spin_ns = now().as_nanos();
+        let ts = SmolInstant::from_micros((after_spin_ns / 1_000) as i64);
+        if let Some(smol_delay) = self.iface.poll_delay(ts, &self.sockets) {
+            budget = budget.min(Duration::from_micros(smol_delay.total_micros()));
+        }
+
+        if budget.is_zero() {
+            yield_now().await;
+            return;
+        }
+
+        // Push any lazy VirtIO RX refills before parking the core in `HLT`.
+        self.nic.flush_rx_doorbell();
 
         if self.nic.msix_enabled() {
             let slot = self.irq_slot;

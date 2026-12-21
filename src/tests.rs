@@ -1200,3 +1200,56 @@ fn shared_ip_config_publishes_and_clears_lock_free_for_rss_workers() {
     assert_eq!(shared.version(), 4);
     assert_eq!(shared.snapshot(), (4, None));
 }
+
+#[test]
+fn virtio_rx_lazy_doorbell_coalesces_until_threshold_or_force_flush() {
+    use core::ptr;
+
+    use crate::virtio::net::{VIRTIO_NET_HDR_LEN, VirtioNetRx};
+
+    #[repr(C)]
+    struct VirtqUsedElem {
+        id: u32,
+        len: u32,
+    }
+
+    // 64-slot RX ring with all 64 buffers pre-posted -> plenty of headroom so
+    // lazy RX refills coalesce up to 16 packets per MMIO doorbell ring.
+    let mut rx_ring = vec![0u64; (2 * PAGE_SIZE_4K as usize) / 8];
+    let rx_ring_ptr = NonNull::new(rx_ring.as_mut_ptr().cast::<u8>()).unwrap();
+    let mut rx_pool = vec![0u8; 64 * 2048];
+    let rx_pool_ptr = NonNull::new(rx_pool.as_mut_ptr()).unwrap();
+    let rxq =
+        unsafe { SplitVirtqueue::from_raw_for_test(rx_ring_ptr, PhysAddr::new(0x30_0000), 64) };
+    let mut rx =
+        unsafe { VirtioNetRx::from_raw_for_test(rxq, rx_pool_ptr, PhysAddr::new(0x6000_0000), 64) };
+
+    let mut used_idx: u16 = 0;
+    for i in 0..17u16 {
+        let slot = usize::from(used_idx % 64);
+        unsafe {
+            let used_base = rx_ring_ptr.as_ptr().add(PAGE_SIZE_4K as usize);
+            let elem_ptr = used_base.add(4).cast::<VirtqUsedElem>().add(slot);
+            ptr::write_volatile(
+                elem_ptr,
+                VirtqUsedElem {
+                    id: u32::from(i % 64),
+                    len: (VIRTIO_NET_HDR_LEN + 64) as u32,
+                },
+            );
+            used_idx = used_idx.wrapping_add(1);
+            ptr::write_volatile(used_base.add(2).cast::<u16>(), used_idx);
+        }
+        let buf = rx.try_recv_zero_copy().expect("recv packet");
+        assert_eq!(buf.as_slice().len(), 64);
+        drop(buf);
+        if i < 15 {
+            assert_eq!(rx.doorbell_rings_for_test(), 0);
+        } else {
+            assert_eq!(rx.doorbell_rings_for_test(), 1);
+        }
+    }
+    // 17th refill is pending; force-flushing before `HLT` emits the 2nd doorbell.
+    rx.flush_doorbell_force_for_test();
+    assert_eq!(rx.doorbell_rings_for_test(), 2);
+}
