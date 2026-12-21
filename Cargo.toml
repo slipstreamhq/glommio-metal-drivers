@@ -25,11 +25,13 @@ tls = [
     "dep:ed25519-dalek",
     "dep:zeroize",
 ]
+quic = ["tls", "metal-net", "dep:quic-core"]
 
 [dependencies]
 ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"], optional = true }
 glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "61eee39", default-features = false, features = ["alloc"] }
 glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "1b6859b", default-features = false, optional = true }
+quic-core = { git = "https://github.com/slipstreamhq/quic-core.git", rev = "b008e21", default-features = false, features = ["h3"], optional = true }
 rustls = { version = "0.23", default-features = false, optional = true }
 rustls-pki-types = { version = "1.12", default-features = false, features = ["alloc"], optional = true }
 smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp"], optional = true }

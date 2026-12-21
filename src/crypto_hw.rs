@@ -1635,6 +1635,40 @@ mod x86_aes_gcm {
             }
         }
     }
+
+    #[repr(C, align(16))]
+    pub struct X86Aes128Ecb {
+        rk: [[u8; 16]; 11],
+    }
+
+    impl Drop for X86Aes128Ecb {
+        fn drop(&mut self) {
+            for k in &mut self.rk {
+                k.zeroize();
+            }
+        }
+    }
+
+    impl X86Aes128Ecb {
+        /// # Safety
+        ///
+        /// Caller must have verified `aes` and `sse4.1`.
+        pub unsafe fn new(key: &[u8; 16]) -> Self {
+            let mut rk = [[0u8; 16]; 11];
+            // SAFETY: Caller verified AES-NI.
+            unsafe { aes128_expand_key(key.as_ptr(), rk.as_mut_ptr()) };
+            Self { rk }
+        }
+
+        /// # Safety
+        ///
+        /// Caller must have verified `aes`.
+        pub unsafe fn encrypt_block(&self, mut block: [u8; 16]) -> [u8; 16] {
+            // SAFETY: Caller verified AES-NI.
+            unsafe { aes128_ecb_block(self.rk.as_ptr(), block.as_mut_ptr()) };
+            block
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -2016,6 +2050,44 @@ mod arm_aes_gcm {
             }
         }
     }
+
+    #[repr(C, align(16))]
+    pub struct ArmAes128Ecb {
+        rk: [[u8; 16]; 11],
+    }
+
+    impl Drop for ArmAes128Ecb {
+        fn drop(&mut self) {
+            for k in &mut self.rk {
+                k.zeroize();
+            }
+        }
+    }
+
+    impl ArmAes128Ecb {
+        /// # Safety
+        ///
+        /// Caller must have verified ARMv8 `AES` in `ID_AA64ISAR0_EL1`.
+        pub unsafe fn new(key: &[u8; 16]) -> Self {
+            Self {
+                rk: aes128_expand_key_fips197(key),
+            }
+        }
+
+        /// # Safety
+        ///
+        /// Caller must have verified ARMv8 `AES`.
+        pub unsafe fn encrypt_block(&self, block: [u8; 16]) -> [u8; 16] {
+            // SAFETY: Caller verified ARMv8 AES.
+            unsafe {
+                let rk = load_rk(&self.rk);
+                let out_v = aes128_encrypt_block(vld1q_u8(block.as_ptr()), &rk);
+                let mut out = [0u8; 16];
+                vst1q_u8(out.as_mut_ptr(), out_v);
+                out
+            }
+        }
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -2136,6 +2208,88 @@ impl HwAes128Gcm {
                 unsafe { hw.decrypt_in_place_detached(nonce, aad, buf, tag) }
             }
             Aes128GcmInner::Soft(sw) => sw.decrypt_in_place_detached(nonce, aad, buf, tag),
+        }
+    }
+}
+
+enum Aes128EcbInner {
+    #[cfg(target_arch = "x86_64")]
+    X86(x86_aes_gcm::X86Aes128Ecb),
+    #[cfg(target_arch = "aarch64")]
+    Arm(arm_aes_gcm::ArmAes128Ecb),
+    Soft([[u8; 16]; 11]),
+}
+
+impl Drop for Aes128EcbInner {
+    fn drop(&mut self) {
+        if let Self::Soft(rk) = self {
+            for k in rk {
+                k.zeroize();
+            }
+        }
+    }
+}
+
+/// Runtime-dispatched hardware-accelerated single-block AES-128-ECB cipher
+/// used for RFC 9001 §5.4.3 QUIC Header Protection masking.
+pub struct HwAes128Ecb {
+    inner: Aes128EcbInner,
+}
+
+impl fmt::Debug for HwAes128Ecb {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HwAes128Ecb")
+            .field("hw", &self.is_hardware())
+            .finish()
+    }
+}
+
+impl HwAes128Ecb {
+    /// Initializes an AES-128-ECB instance, selecting hardware AES-NI (`x86_64`)
+    /// or ARMv8 `AESE`/`AESMC` (`aarch64`) when supported by the CPU.
+    pub fn new(key: &[u8; 16]) -> Self {
+        let caps = metal_crypto_features();
+        #[cfg(target_arch = "x86_64")]
+        if caps.aes_ni && caps.sse41 {
+            // SAFETY: Verified `aes + sse4.1` via `CPUID`.
+            return Self {
+                inner: Aes128EcbInner::X86(unsafe { x86_aes_gcm::X86Aes128Ecb::new(key) }),
+            };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if caps.arm_aes {
+            // SAFETY: Verified ARMv8 `AES` via `ID_AA64ISAR0_EL1`.
+            return Self {
+                inner: Aes128EcbInner::Arm(unsafe { arm_aes_gcm::ArmAes128Ecb::new(key) }),
+            };
+        }
+        let _ = caps;
+        Self {
+            inner: Aes128EcbInner::Soft(aes128_expand_key_fips197(key)),
+        }
+    }
+
+    /// Returns `true` if this instance uses hardware AES instructions.
+    #[inline]
+    pub fn is_hardware(&self) -> bool {
+        !matches!(self.inner, Aes128EcbInner::Soft(_))
+    }
+
+    /// Encrypts a single 16-byte block under AES-128-ECB.
+    #[inline]
+    pub fn encrypt_block(&self, block: [u8; 16]) -> [u8; 16] {
+        match &self.inner {
+            #[cfg(target_arch = "x86_64")]
+            Aes128EcbInner::X86(hw) => {
+                // SAFETY: Construction verified CPU features.
+                unsafe { hw.encrypt_block(block) }
+            }
+            #[cfg(target_arch = "aarch64")]
+            Aes128EcbInner::Arm(hw) => {
+                // SAFETY: Construction verified CPU features.
+                unsafe { hw.encrypt_block(block) }
+            }
+            Aes128EcbInner::Soft(rk) => SoftAes128Gcm::encrypt_block(rk, block),
         }
     }
 }
@@ -2996,6 +3150,47 @@ impl HwChaCha20Poly1305 {
     }
 }
 
+/// RFC 9001 §5.4.4 ChaCha20 Header Protection mask generator for QUIC v1.
+pub struct HwChaCha20Hp {
+    key_words: [u32; 8],
+}
+
+impl fmt::Debug for HwChaCha20Hp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HwChaCha20Hp").finish_non_exhaustive()
+    }
+}
+
+impl Drop for HwChaCha20Hp {
+    fn drop(&mut self) {
+        self.key_words.zeroize();
+    }
+}
+
+impl HwChaCha20Hp {
+    /// Creates a new ChaCha20 QUIC Header Protection key from a 32-byte key.
+    pub fn new(key: &[u8; 32]) -> Self {
+        let mut key_words = [0u32; 8];
+        for (i, dst) in key_words.iter_mut().enumerate() {
+            *dst = u32::from_le_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);
+        }
+        Self { key_words }
+    }
+
+    /// Computes the 5-byte RFC 9001 §5.4.4 Header Protection mask from a 16-byte sample.
+    #[inline]
+    pub fn mask(&self, sample: &[u8; 16]) -> [u8; 5] {
+        let counter = u32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
+        let nonce = [
+            u32::from_le_bytes([sample[4], sample[5], sample[6], sample[7]]),
+            u32::from_le_bytes([sample[8], sample[9], sample[10], sample[11]]),
+            u32::from_le_bytes([sample[12], sample[13], sample[14], sample[15]]),
+        ];
+        let block = chacha20_block_soft(&self.key_words, counter, &nonce);
+        [block[0], block[1], block[2], block[3], block[4]]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::vec;
@@ -3245,5 +3440,37 @@ mod tests {
             assert!(hw.decrypt_in_place_detached(&nonce, &aad, &mut h_backed[5..5 + len], &ht));
             assert_eq!(&h_backed[5..5 + len], orig.as_slice());
         }
+    }
+
+    #[test]
+    fn hw_aes128_ecb_and_chacha20_hp_match_rfc_vectors() {
+        // FIPS 197 Appendix B AES-128 single-block test vector.
+        let key: [u8; 16] = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
+        ];
+        let pt: [u8; 16] = [
+            0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d, 0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37,
+            0x07, 0x34,
+        ];
+        let expected: [u8; 16] = [
+            0x39, 0x25, 0x84, 0x1d, 0x02, 0xdc, 0x09, 0xfb, 0xdc, 0x11, 0x85, 0x97, 0x19, 0x6a,
+            0x0b, 0x32,
+        ];
+        let ecb = HwAes128Ecb::new(&key);
+        assert_eq!(ecb.encrypt_block(pt), expected);
+
+        // RFC 9001 Appendix A.5 ChaCha20 Header Protection mask vector.
+        let hp_key: [u8; 32] = [
+            0x25, 0xa2, 0x82, 0xb9, 0xe8, 0x2f, 0x06, 0xf2, 0x1f, 0x48, 0x89, 0x17, 0xa4, 0xfc,
+            0x8f, 0x1b, 0x73, 0x57, 0x36, 0x85, 0x60, 0x85, 0x97, 0xd0, 0xef, 0xcb, 0x07, 0x6b,
+            0x0a, 0xb7, 0xa7, 0xa4,
+        ];
+        let sample: [u8; 16] = [
+            0x5e, 0x5c, 0xd5, 0x5c, 0x41, 0xf6, 0x90, 0x80, 0x57, 0x5d, 0x79, 0x99, 0xc2, 0x5a,
+            0x5b, 0xfb,
+        ];
+        let hp = HwChaCha20Hp::new(&hp_key);
+        assert_eq!(hp.mask(&sample), [0xae, 0xfe, 0xfe, 0x7d, 0x03]);
     }
 }

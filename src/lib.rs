@@ -24,6 +24,8 @@ pub mod net_stack;
 pub mod nvme;
 pub mod pci;
 pub mod probe;
+#[cfg(feature = "quic")]
+pub mod quic_net;
 #[cfg(test)]
 mod tests;
 #[cfg(feature = "tls")]
@@ -34,8 +36,8 @@ pub mod watchdog;
 
 #[cfg(feature = "tls")]
 pub use crate::crypto_hw::{
-    HwAes128Gcm, HwChaCha20Poly1305, HwHmacSha256, HwSha256, metal_crypto_features,
-    refresh_crypto_features,
+    HwAes128Ecb, HwAes128Gcm, HwChaCha20Hp, HwChaCha20Poly1305, HwHmacSha256, HwSha256,
+    metal_crypto_features, refresh_crypto_features,
 };
 #[cfg(feature = "smoltcp")]
 pub use crate::net_smoltcp::{
@@ -48,6 +50,8 @@ pub use crate::net_stack::{
     MetalNetPool, MetalNetStack, MetalNetWorkerSpec, MetalUdpSocket, NetPollOutcome,
     NetStackConfig, SharedIpConfig, StaticFallbackIpv4, configure_low_latency_tcp,
 };
+#[cfg(feature = "quic")]
+pub use crate::quic_net::{MetalQuicCryptoProvider, MetalQuicEndpoint};
 #[cfg(feature = "tls")]
 pub use crate::tls::{
     MetalTimeProvider, MetalTlsSession, TLS13_AES_128_GCM_SHA256, TLS13_CHACHA20_POLY1305_SHA256,
@@ -101,6 +105,8 @@ pub use crate::{
 pub use glommio_metal_hal;
 #[cfg(feature = "metal-net")]
 pub use glommio_metal_runtime;
+#[cfg(feature = "quic")]
+pub use quic_core;
 #[cfg(feature = "tls")]
 pub use rustls;
 #[cfg(feature = "tls")]
