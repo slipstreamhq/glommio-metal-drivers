@@ -66,7 +66,8 @@ const AQ_OP_CREATE_SQ: u8 = 1;
 const AQ_OP_CREATE_CQ: u8 = 3;
 const AQ_OP_GET_FEATURE: u8 = 8;
 const AQ_OP_SET_FEATURE: u8 = 9;
-const AQ_FLAGS_CTRL_DATA: u8 = 1 << 1;
+// `ENA_ADMIN_AQ_COMMON_DESC_CTRL_DATA_INDIRECT_MASK` (`BIT(2)`).
+const AQ_FLAGS_CTRL_DATA_INDIRECT: u8 = 1 << 2;
 
 // Admin feature IDs (`enum ena_admin_aq_feature_id`).
 const FEAT_DEVICE_ATTRIBUTES: u8 = 1;
@@ -1425,7 +1426,7 @@ impl EnaDevice {
         } else {
             (PLACEMENT_HOST, tx_sq_phys)
         };
-        let (tx_db_off, tx_llq_off) =
+        let (_tx0_sq_idx, tx_db_off, tx_llq_off) =
             ena.create_io_sq(SQ_DIR_TX, tx_policy, tx_cq_idx, IO_QUEUE_DEPTH, tx_sq_ba)?;
         ena.tx.tx_sq_db = ena.reg_bar_virt + tx_db_off as usize;
         ena.tx.tx_placement = match use_llq {
@@ -1443,7 +1444,7 @@ impl EnaDevice {
         } else {
             ena.msix_enabled = false;
         }
-        let (rx0_db_off, _) = ena.create_io_sq(
+        let (rx0_sq_idx, rx0_db_off, _) = ena.create_io_sq(
             SQ_DIR_RX,
             PLACEMENT_HOST,
             rx0_cq_idx,
@@ -1458,8 +1459,8 @@ impl EnaDevice {
         ena.rx.ring_rx_doorbell();
 
         // 7. Create secondary per-core queue pairs `1..active_queues` and configure hardware RSS.
-        let mut rx_cq_ids = Vec::with_capacity(usize::from(active_queues));
-        rx_cq_ids.push(rx0_cq_idx);
+        let mut rx_sq_ids = Vec::with_capacity(usize::from(active_queues));
+        rx_sq_ids.push(rx0_sq_idx);
         let mut extra_queues = Vec::with_capacity(usize::from(active_queues.saturating_sub(1)));
 
         for q_idx in 1..active_queues {
@@ -1468,14 +1469,14 @@ impl EnaDevice {
                 use_llq,
                 rx_msix_entries[usize::from(q_idx)],
                 pages,
-                &mut rx_cq_ids,
+                &mut rx_sq_ids,
             ) else {
                 break;
             };
             extra_queues.push(qp);
         }
 
-        if rx_cq_ids.len() > 1 {
+        if rx_sq_ids.len() > 1 {
             if (ena.attrs.supported_features & (1 << FEAT_RSS_HASH_FUNCTION)) != 0 {
                 let _ = ena.try_configure_rss_hash_function(pages);
             }
@@ -1483,7 +1484,7 @@ impl EnaDevice {
                 let _ = ena.try_configure_rss_hash_input(pages);
             }
             if (ena.attrs.supported_features & (1 << FEAT_RSS_IND_TABLE)) != 0 {
-                ena.rss_configured = ena.try_configure_rss_ind_table(&rx_cq_ids, pages).is_ok();
+                ena.rss_configured = ena.try_configure_rss_ind_table(&rx_sq_ids, pages).is_ok();
             }
         }
 
@@ -1496,7 +1497,7 @@ impl EnaDevice {
         use_llq: Option<usize>,
         rx_msix_entry: Option<u32>,
         pages: &mut P,
-        rx_cq_ids: &mut Vec<u16>,
+        rx_sq_ids: &mut Vec<u16>,
     ) -> Result<EnaQueuePair, EnaError> {
         let (tx_sq_raw, tx_sq_phys) = pages.alloc_pages(1).ok_or(EnaError::OutOfMemory)?;
         let (tx_cq_raw, tx_cq_phys) = pages.alloc_pages(1).ok_or(EnaError::OutOfMemory)?;
@@ -1532,7 +1533,7 @@ impl EnaDevice {
         } else {
             (PLACEMENT_HOST, tx_sq_phys)
         };
-        let (tx_db_off, tx_llq_off) =
+        let (_tx_sq_idx, tx_db_off, tx_llq_off) =
             self.create_io_sq(SQ_DIR_TX, tx_policy, tx_cq_idx, IO_QUEUE_DEPTH, tx_sq_ba)?;
         let tx_placement = match use_llq {
             Some(mem_virt) => EnaTxPlacement::LowLatencyQueue {
@@ -1543,7 +1544,7 @@ impl EnaDevice {
 
         let (rx_cq_idx, rx_intr_unmask_off) =
             self.create_io_cq(rx_cq_phys, 4, IO_QUEUE_DEPTH, rx_msix_entry)?;
-        let (rx_db_off, _) = self.create_io_sq(
+        let (rx_sq_idx, rx_db_off, _) = self.create_io_sq(
             SQ_DIR_RX,
             PLACEMENT_HOST,
             rx_cq_idx,
@@ -1583,7 +1584,7 @@ impl EnaDevice {
         }
         rx.ring_rx_doorbell();
 
-        rx_cq_ids.push(rx_cq_idx);
+        rx_sq_ids.push(rx_sq_idx);
         Ok(EnaQueuePair {
             mac: self.attrs.mac_addr,
             queue_index,
@@ -1622,7 +1623,7 @@ impl EnaDevice {
         let mut cmd = EnaAdminAqEntry::default();
         cmd.common.opcode = AQ_OP_SET_FEATURE;
         if let Some(phys) = ctrl_phys {
-            cmd.common.flags = AQ_FLAGS_CTRL_DATA;
+            cmd.common.flags = AQ_FLAGS_CTRL_DATA_INDIRECT;
             let ba = EnaCommonMemAddr::from_phys(phys);
             cmd.data[0] = ba.mem_addr_low;
             cmd.data[1] = u32::from(ba.mem_addr_high);
@@ -1638,8 +1639,8 @@ impl EnaDevice {
     }
 
     /// Encodes the `SET_FEATURE(ENA_ADMIN_RSS_INDIRECTION_TABLE_CONFIG)` Admin
-    /// Queue command matching `ena_com_indirect_table_set` (`CTRL_DATA` set,
-    /// `size` in `data[5]`, `inline_index = 0xFFFF_FFFF` in `data[6]`).
+    /// Queue command matching `ena_com_indirect_table_set` (`CTRL_DATA_INDIRECT`
+    /// set, `size` in `data[5]`, `inline_index = 0xFFFF_FFFF` in `data[6]`).
     pub(crate) fn build_rss_ind_table_set_cmd(
         tbl_phys: PhysAddr,
         table_bytes: u32,
@@ -1648,7 +1649,7 @@ impl EnaDevice {
         let ba = EnaCommonMemAddr::from_phys(tbl_phys);
         let mut cmd = EnaAdminAqEntry::default();
         cmd.common.opcode = AQ_OP_SET_FEATURE;
-        cmd.common.flags = AQ_FLAGS_CTRL_DATA;
+        cmd.common.flags = AQ_FLAGS_CTRL_DATA_INDIRECT;
         cmd.data[0] = ba.mem_addr_low;
         cmd.data[1] = u32::from(ba.mem_addr_high);
         cmd.data[2] = table_bytes;
@@ -1713,13 +1714,14 @@ impl EnaDevice {
         let ba = EnaCommonMemAddr::from_phys(buf_phys);
         let mut get_cmd = EnaAdminAqEntry::default();
         get_cmd.common.opcode = AQ_OP_GET_FEATURE;
-        get_cmd.common.flags = AQ_FLAGS_CTRL_DATA;
+        get_cmd.common.flags = AQ_FLAGS_CTRL_DATA_INDIRECT;
         get_cmd.data[0] = ba.mem_addr_low;
         get_cmd.data[1] = u32::from(ba.mem_addr_high);
         get_cmd.data[2] = CTRL_BYTES;
         get_cmd.data[3] = u32::from(FEAT_RSS_HASH_INPUT) << 8;
-        self.exec_admin_cmd(get_cmd)?;
+        let get_resp = self.exec_admin_cmd(get_cmd)?;
         fence(Ordering::Acquire);
+        let supported_sort = (get_resp.data[0] & 0xFFFF) as u16;
 
         // Configure 4-tuple hashing for TCP4 (0), UDP4 (1), TCP6 (2), UDP6 (3)
         // and 2-tuple L3 hashing for IP4 (4) and IP6 (5), masked by hardware support.
@@ -1747,18 +1749,20 @@ impl EnaDevice {
 
         let mut set_cmd = EnaAdminAqEntry::default();
         set_cmd.common.opcode = AQ_OP_SET_FEATURE;
-        set_cmd.common.flags = AQ_FLAGS_CTRL_DATA;
+        set_cmd.common.flags = AQ_FLAGS_CTRL_DATA_INDIRECT;
         set_cmd.data[0] = ba.mem_addr_low;
         set_cmd.data[1] = u32::from(ba.mem_addr_high);
         set_cmd.data[2] = CTRL_BYTES;
         set_cmd.data[3] = u32::from(FEAT_RSS_HASH_INPUT) << 8;
+        // Enable symmetric L3 + L4 input sorting (`0x3`) when supported by hardware.
+        set_cmd.data[4] = u32::from(supported_sort & 0x3) << 16;
         self.exec_admin_cmd(set_cmd)?;
         Ok(())
     }
 
     fn try_configure_rss_ind_table<P: PageProvider>(
         &mut self,
-        rx_cq_ids: &[u16],
+        rx_sq_ids: &[u16],
         pages: &mut P,
     ) -> Result<(), EnaError> {
         let info = self.get_feature(FEAT_RSS_IND_TABLE, 0)?;
@@ -1772,8 +1776,9 @@ impl EnaDevice {
             ptr::write_bytes(tbl_virt.as_ptr(), 0, PAGE_SIZE_4K as usize);
             let slots = tbl_virt.as_ptr().cast::<u32>();
             for i in 0..entries {
-                let cq_id = rx_cq_ids[i % rx_cq_ids.len()];
-                ptr::write_volatile(slots.add(i), u32::from(cq_id));
+                // Per `ena_com_ind_tbl_convert_to_device`: `cq_idx` holds the RX SQ hardware index.
+                let sq_id = rx_sq_ids[i % rx_sq_ids.len()];
+                ptr::write_volatile(slots.add(i), u32::from(sq_id));
             }
         }
         fence(Ordering::Release);
@@ -2016,7 +2021,7 @@ impl EnaDevice {
         cq_idx: u16,
         depth: u16,
         sq_phys: PhysAddr,
-    ) -> Result<(u32, u32), EnaError> {
+    ) -> Result<(u16, u32, u32), EnaError> {
         let mut cmd = EnaAdminAqEntry::default();
         cmd.common.opcode = AQ_OP_CREATE_SQ;
         let sq_identity = (direction & 0x7) << 5;
@@ -2031,9 +2036,10 @@ impl EnaDevice {
             cmd.data[3] = u32::from(ba.mem_addr_high);
         }
         let resp = self.exec_admin_cmd(cmd)?;
+        let sq_idx = (resp.data[0] & 0xFFFF) as u16;
         let doorbell_offset = resp.data[1];
         let llq_desc_offset = resp.data[2];
-        Ok((doorbell_offset, llq_desc_offset))
+        Ok((sq_idx, doorbell_offset, llq_desc_offset))
     }
 
     /// Returns the NIC's 6-byte Ethernet MAC address assigned by Nitro.

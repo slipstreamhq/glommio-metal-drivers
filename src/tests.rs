@@ -1182,7 +1182,7 @@ fn ena_rss_admin_commands_match_hardware_abi() {
     let tbl_phys = PhysAddr::new(0x0000_0001_2345_6000);
     let ind = EnaDevice::build_rss_ind_table_set_cmd(tbl_phys, 512, 7);
     assert_eq!(ind.common.opcode, 9); // AQ_OP_SET_FEATURE
-    assert_eq!(ind.common.flags, 1 << 1); // ENA_ADMIN_AQ_COMMON_DESC_CTRL_DATA_MASK
+    assert_eq!(ind.common.flags, 1 << 2); // ENA_ADMIN_AQ_COMMON_DESC_CTRL_DATA_INDIRECT_MASK
     assert_eq!(ind.data[0], 0x2345_6000);
     assert_eq!(ind.data[1], 0x0001);
     assert_eq!(ind.data[2], 512);
@@ -1193,7 +1193,7 @@ fn ena_rss_admin_commands_match_hardware_abi() {
 
     let hf = EnaDevice::build_rss_hash_func_set_cmd(1 << 1, Some(tbl_phys), 48);
     assert_eq!(hf.common.opcode, 9);
-    assert_eq!(hf.common.flags, 1 << 1);
+    assert_eq!(hf.common.flags, 1 << 2);
     assert_eq!(hf.data[2], 48);
     assert_eq!(hf.data[3], 10 << 8); // ENA_ADMIN_RSS_HASH_FUNCTION
     assert_eq!(hf.data[4], 0);
