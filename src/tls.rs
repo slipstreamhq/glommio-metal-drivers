@@ -950,6 +950,23 @@ impl MetalTlsSession {
         }
     }
 
+    /// Queues all bytes from `buf` for encryption, swapping buffer ownership in
+    /// O(1) (zero copy, zero reallocation) when `self`'s internal plaintext
+    /// queue is currently empty.
+    pub fn queue_plaintext_buf(&mut self, buf: &mut Vec<u8>) {
+        if buf.is_empty() {
+            return;
+        }
+        if self.plain_tx_off >= self.plain_tx.len() {
+            self.plain_tx.clear();
+            self.plain_tx_off = 0;
+            core::mem::swap(&mut self.plain_tx, buf);
+        } else {
+            self.plain_tx.extend_from_slice(buf);
+            buf.clear();
+        }
+    }
+
     /// Requests a TLS `close_notify` alert once all queued plaintext has been encrypted.
     pub fn queue_close_notify(&mut self) {
         self.close_notify_requested = true;
@@ -980,8 +997,6 @@ impl MetalTlsSession {
     /// application data into `plain_rx_out` and staging outbound handshake or
     /// application ciphertext into [`Self::pending_ciphertext`].
     pub fn poll(&mut self, plain_rx_out: &mut Vec<u8>) -> Result<TlsPollStatus, Error> {
-        let mut scratch = [0u8; 4096];
-
         for _ in 0..MAX_POLL_STEPS {
             let status = self.conn.process_tls_records(&mut self.tls_rx);
             let mut total_discard = status.discard;
@@ -1019,17 +1034,21 @@ impl MetalTlsSession {
                     keep_going = true;
                 }
                 ConnectionState::EncodeTlsData(mut enc) => {
-                    match enc.encode(&mut scratch) {
-                        Ok(n) => self.tls_tx.extend_from_slice(&scratch[..n]),
+                    let base = self.tls_tx.len();
+                    self.tls_tx.resize(base + 2048, 0);
+                    match enc.encode(&mut self.tls_tx[base..]) {
+                        Ok(n) => self.tls_tx.truncate(base + n),
                         Err(EncodeError::InsufficientSize(InsufficientSizeError {
                             required_size,
                         })) => {
-                            let mut big = vec![0u8; required_size];
-                            if let Ok(n) = enc.encode(&mut big) {
-                                self.tls_tx.extend_from_slice(&big[..n]);
+                            self.tls_tx.resize(base + required_size, 0);
+                            if let Ok(n) = enc.encode(&mut self.tls_tx[base..]) {
+                                self.tls_tx.truncate(base + n);
+                            } else {
+                                self.tls_tx.truncate(base);
                             }
                         }
-                        Err(EncodeError::AlreadyEncoded) => {}
+                        Err(EncodeError::AlreadyEncoded) => self.tls_tx.truncate(base),
                     }
                     keep_going = true;
                 }
@@ -1046,24 +1065,34 @@ impl MetalTlsSession {
                         let remaining = &self.plain_tx[self.plain_tx_off..];
                         let chunk_len = remaining.len().min(MAX_TLS_RECORD_PLAINTEXT);
                         let chunk = &remaining[..chunk_len];
-                        match wt.encrypt(chunk, &mut scratch) {
+                        // TLS 1.3 ciphertext record = 5B header + payload + 1B type + 16B tag.
+                        let base = self.tls_tx.len();
+                        let initial = chunk_len + 22;
+                        self.tls_tx.resize(base + initial, 0);
+                        match wt.encrypt(chunk, &mut self.tls_tx[base..]) {
                             Ok(n) => {
-                                self.tls_tx.extend_from_slice(&scratch[..n]);
+                                self.tls_tx.truncate(base + n);
                                 self.plain_tx_off += chunk_len;
                             }
                             Err(EncryptError::InsufficientSize(InsufficientSizeError {
                                 required_size,
                             })) => {
-                                let mut big = vec![0u8; required_size];
-                                match wt.encrypt(chunk, &mut big) {
+                                self.tls_tx.resize(base + required_size, 0);
+                                match wt.encrypt(chunk, &mut self.tls_tx[base..]) {
                                     Ok(n) => {
-                                        self.tls_tx.extend_from_slice(&big[..n]);
+                                        self.tls_tx.truncate(base + n);
                                         self.plain_tx_off += chunk_len;
                                     }
-                                    Err(_) => return Err(Error::EncryptError),
+                                    Err(_) => {
+                                        self.tls_tx.truncate(base);
+                                        return Err(Error::EncryptError);
+                                    }
                                 }
                             }
-                            Err(EncryptError::EncryptExhausted) => return Err(Error::EncryptError),
+                            Err(EncryptError::EncryptExhausted) => {
+                                self.tls_tx.truncate(base);
+                                return Err(Error::EncryptError);
+                            }
                         }
                     }
                     if self.plain_tx_off >= self.plain_tx.len() && !self.plain_tx.is_empty() {
@@ -1074,21 +1103,27 @@ impl MetalTlsSession {
                         && !self.close_notify_sent
                         && self.plain_tx_off >= self.plain_tx.len()
                     {
-                        match wt.queue_close_notify(&mut scratch) {
+                        let base = self.tls_tx.len();
+                        self.tls_tx.resize(base + 64, 0);
+                        match wt.queue_close_notify(&mut self.tls_tx[base..]) {
                             Ok(n) => {
-                                self.tls_tx.extend_from_slice(&scratch[..n]);
+                                self.tls_tx.truncate(base + n);
                                 self.close_notify_sent = true;
                             }
                             Err(EncryptError::InsufficientSize(InsufficientSizeError {
                                 required_size,
                             })) => {
-                                let mut big = vec![0u8; required_size];
-                                if let Ok(n) = wt.queue_close_notify(&mut big) {
-                                    self.tls_tx.extend_from_slice(&big[..n]);
+                                self.tls_tx.resize(base + required_size, 0);
+                                if let Ok(n) = wt.queue_close_notify(&mut self.tls_tx[base..]) {
+                                    self.tls_tx.truncate(base + n);
                                     self.close_notify_sent = true;
+                                } else {
+                                    self.tls_tx.truncate(base);
                                 }
                             }
-                            Err(EncryptError::EncryptExhausted) => {}
+                            Err(EncryptError::EncryptExhausted) => {
+                                self.tls_tx.truncate(base);
+                            }
                         }
                     }
                 }
