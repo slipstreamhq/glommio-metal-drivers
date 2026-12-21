@@ -852,6 +852,9 @@ pub fn build_tls13_server_config(
     // Pure single-server unikernel; disable stateful session tickets to avoid
     // requiring a separate ticket key rotation store on stateless nodes.
     cfg.send_tls13_tickets = 0;
+    // Honor the server's hardware-capability cipher preference (AES-128-GCM
+    // first on AES-NI/ARMv8-AES CPUs, ChaCha20-Poly1305 first otherwise).
+    cfg.ignore_client_order = true;
     Ok(Arc::new(cfg))
 }
 
