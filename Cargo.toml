@@ -14,5 +14,5 @@ default = []
 runtime = ["dep:glommio-metal-runtime"]
 
 [dependencies]
-glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "61eee39", default-features = false, features = ["alloc"] }
-glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "b1ea149", default-features = false, optional = true }
+glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "c2acd21", default-features = false, features = ["alloc"] }
+glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "08f5082", default-features = false, optional = true }

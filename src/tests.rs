@@ -1183,9 +1183,10 @@ fn ena_rss_admin_commands_match_hardware_abi() {
     let ind = EnaDevice::build_rss_ind_table_set_cmd(tbl_phys, 512, 7);
     assert_eq!(ind.common.opcode, 9); // AQ_OP_SET_FEATURE
     assert_eq!(ind.common.flags, 1 << 2); // ENA_ADMIN_AQ_COMMON_DESC_CTRL_DATA_INDIRECT_MASK
-    assert_eq!(ind.data[0], 0x2345_6000);
-    assert_eq!(ind.data[1], 0x0001);
-    assert_eq!(ind.data[2], 512);
+    // `struct ena_admin_ctrl_buff_info`: length at data[0], address (lo, hi) at data[1..3].
+    assert_eq!(ind.data[0], 512);
+    assert_eq!(ind.data[1], 0x2345_6000);
+    assert_eq!(ind.data[2], 0x0001);
     assert_eq!(ind.data[3], 12 << 8); // ENA_ADMIN_RSS_INDIRECTION_TABLE_CONFIG
     assert_eq!(ind.data[4], 0); // min_size | max_size
     assert_eq!(ind.data[5], 7); // size = log2(128)
@@ -1194,7 +1195,9 @@ fn ena_rss_admin_commands_match_hardware_abi() {
     let hf = EnaDevice::build_rss_hash_func_set_cmd(1 << 1, Some(tbl_phys), 48);
     assert_eq!(hf.common.opcode, 9);
     assert_eq!(hf.common.flags, 1 << 2);
-    assert_eq!(hf.data[2], 48);
+    assert_eq!(hf.data[0], 48);
+    assert_eq!(hf.data[1], 0x2345_6000);
+    assert_eq!(hf.data[2], 0x0001);
     assert_eq!(hf.data[3], 10 << 8); // ENA_ADMIN_RSS_HASH_FUNCTION
     assert_eq!(hf.data[4], 0);
     assert_eq!(hf.data[5], 1 << 1); // BIT(ENA_ADMIN_TOEPLITZ)

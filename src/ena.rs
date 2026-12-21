@@ -1477,14 +1477,16 @@ impl EnaDevice {
         }
 
         if rx_sq_ids.len() > 1 {
+            // Follow Linux `ena_rss_configure` sequence: indirection table,
+            // then hash function, then hash input tuple selection.
+            if (ena.attrs.supported_features & (1 << FEAT_RSS_IND_TABLE)) != 0 {
+                ena.rss_configured = ena.try_configure_rss_ind_table(&rx_sq_ids, pages).is_ok();
+            }
             if (ena.attrs.supported_features & (1 << FEAT_RSS_HASH_FUNCTION)) != 0 {
                 let _ = ena.try_configure_rss_hash_function(pages);
             }
             if (ena.attrs.supported_features & (1 << FEAT_RSS_HASH_INPUT)) != 0 {
                 let _ = ena.try_configure_rss_hash_input(pages);
-            }
-            if (ena.attrs.supported_features & (1 << FEAT_RSS_IND_TABLE)) != 0 {
-                ena.rss_configured = ena.try_configure_rss_ind_table(&rx_sq_ids, pages).is_ok();
             }
         }
 
@@ -1612,6 +1614,18 @@ impl EnaDevice {
         })
     }
 
+    /// Populates `struct ena_admin_ctrl_buff_info` inside `cmd.data[0..3]`
+    /// (`u32 length` at `data[0]`, `struct ena_common_mem_addr address` at
+    /// `data[1..3]`) and sets `AQ_FLAGS_CTRL_DATA_INDIRECT`.
+    #[inline]
+    fn set_ctrl_buffer(cmd: &mut EnaAdminAqEntry, phys: PhysAddr, len: u32) {
+        cmd.common.flags |= AQ_FLAGS_CTRL_DATA_INDIRECT;
+        let ba = EnaCommonMemAddr::from_phys(phys);
+        cmd.data[0] = len;
+        cmd.data[1] = ba.mem_addr_low;
+        cmd.data[2] = u32::from(ba.mem_addr_high);
+    }
+
     /// Encodes the `SET_FEATURE(ENA_ADMIN_RSS_HASH_FUNCTION)` Admin Queue
     /// command pointing at a 48-byte `ena_admin_feature_rss_flow_hash_control`
     /// DMA buffer (used for Toeplitz keys) or zero control buffer (for CRC32).
@@ -1623,11 +1637,7 @@ impl EnaDevice {
         let mut cmd = EnaAdminAqEntry::default();
         cmd.common.opcode = AQ_OP_SET_FEATURE;
         if let Some(phys) = ctrl_phys {
-            cmd.common.flags = AQ_FLAGS_CTRL_DATA_INDIRECT;
-            let ba = EnaCommonMemAddr::from_phys(phys);
-            cmd.data[0] = ba.mem_addr_low;
-            cmd.data[1] = u32::from(ba.mem_addr_high);
-            cmd.data[2] = ctrl_len;
+            Self::set_ctrl_buffer(&mut cmd, phys, ctrl_len);
         }
         cmd.data[3] = u32::from(FEAT_RSS_HASH_FUNCTION) << 8;
         // `ena_admin_feature_rss_flow_hash_function`:
@@ -1646,13 +1656,9 @@ impl EnaDevice {
         table_bytes: u32,
         log2_size: u8,
     ) -> EnaAdminAqEntry {
-        let ba = EnaCommonMemAddr::from_phys(tbl_phys);
         let mut cmd = EnaAdminAqEntry::default();
         cmd.common.opcode = AQ_OP_SET_FEATURE;
-        cmd.common.flags = AQ_FLAGS_CTRL_DATA_INDIRECT;
-        cmd.data[0] = ba.mem_addr_low;
-        cmd.data[1] = u32::from(ba.mem_addr_high);
-        cmd.data[2] = table_bytes;
+        Self::set_ctrl_buffer(&mut cmd, tbl_phys, table_bytes);
         cmd.data[3] = u32::from(FEAT_RSS_IND_TABLE) << 8;
         // `ena_admin_feature_rss_ind_table`:
         // data[4] = min_size(lo) | max_size(hi) (ignored on set),
@@ -1711,13 +1717,9 @@ impl EnaDevice {
         }
         fence(Ordering::Release);
 
-        let ba = EnaCommonMemAddr::from_phys(buf_phys);
         let mut get_cmd = EnaAdminAqEntry::default();
         get_cmd.common.opcode = AQ_OP_GET_FEATURE;
-        get_cmd.common.flags = AQ_FLAGS_CTRL_DATA_INDIRECT;
-        get_cmd.data[0] = ba.mem_addr_low;
-        get_cmd.data[1] = u32::from(ba.mem_addr_high);
-        get_cmd.data[2] = CTRL_BYTES;
+        Self::set_ctrl_buffer(&mut get_cmd, buf_phys, CTRL_BYTES);
         get_cmd.data[3] = u32::from(FEAT_RSS_HASH_INPUT) << 8;
         let get_resp = self.exec_admin_cmd(get_cmd)?;
         fence(Ordering::Acquire);
@@ -1749,10 +1751,7 @@ impl EnaDevice {
 
         let mut set_cmd = EnaAdminAqEntry::default();
         set_cmd.common.opcode = AQ_OP_SET_FEATURE;
-        set_cmd.common.flags = AQ_FLAGS_CTRL_DATA_INDIRECT;
-        set_cmd.data[0] = ba.mem_addr_low;
-        set_cmd.data[1] = u32::from(ba.mem_addr_high);
-        set_cmd.data[2] = CTRL_BYTES;
+        Self::set_ctrl_buffer(&mut set_cmd, buf_phys, CTRL_BYTES);
         set_cmd.data[3] = u32::from(FEAT_RSS_HASH_INPUT) << 8;
         // Enable symmetric L3 + L4 input sorting (`0x3`) when supported by hardware.
         set_cmd.data[4] = u32::from(supported_sort & 0x3) << 16;
