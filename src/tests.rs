@@ -1172,3 +1172,57 @@ fn crash_record_json_formatting_handles_none_and_escaping() {
     assert!(json.contains("\\\\"));
     assert!(json.contains("\\n"));
 }
+
+#[test]
+fn ena_rss_admin_commands_match_hardware_abi() {
+    use glommio_metal_hal::addr::PhysAddr;
+
+    use crate::EnaDevice;
+
+    let tbl_phys = PhysAddr::new(0x0000_0001_2345_6000);
+    let ind = EnaDevice::build_rss_ind_table_set_cmd(tbl_phys, 512, 7);
+    assert_eq!(ind.common.opcode, 9); // AQ_OP_SET_FEATURE
+    assert_eq!(ind.common.flags, 1 << 1); // ENA_ADMIN_AQ_COMMON_DESC_CTRL_DATA_MASK
+    assert_eq!(ind.data[0], 0x2345_6000);
+    assert_eq!(ind.data[1], 0x0001);
+    assert_eq!(ind.data[2], 512);
+    assert_eq!(ind.data[3], 12 << 8); // ENA_ADMIN_RSS_INDIRECTION_TABLE_CONFIG
+    assert_eq!(ind.data[4], 0); // min_size | max_size
+    assert_eq!(ind.data[5], 7); // size = log2(128)
+    assert_eq!(ind.data[6], 0xFFFF_FFFF); // inline_index = INVALID
+
+    let hf = EnaDevice::build_rss_hash_func_set_cmd(1 << 1, Some(tbl_phys), 48);
+    assert_eq!(hf.common.opcode, 9);
+    assert_eq!(hf.common.flags, 1 << 1);
+    assert_eq!(hf.data[2], 48);
+    assert_eq!(hf.data[3], 10 << 8); // ENA_ADMIN_RSS_HASH_FUNCTION
+    assert_eq!(hf.data[4], 0);
+    assert_eq!(hf.data[5], 1 << 1); // BIT(ENA_ADMIN_TOEPLITZ)
+    assert_eq!(hf.data[6], 0);
+}
+
+#[test]
+fn unpartitioned_nvme_page0_guard_protects_gpt_and_mbr_boot_disks() {
+    use crate::is_unpartitioned_or_wal_page0;
+
+    // 1. All-zero fresh local NVMe (AWS EC2 Instance Store) -> safe to claim.
+    let blank = [0u8; 4096];
+    assert!(is_unpartitioned_or_wal_page0(&blank));
+
+    // 2. Existing journal-core WAL segment header -> safe to claim for recovery.
+    let mut wal = [0u8; 4096];
+    wal[..8].copy_from_slice(b"JRNLWAL1");
+    assert!(is_unpartitioned_or_wal_page0(&wal));
+
+    // 3. UEFI GPT disk ("EFI PART" at LBA 1) -> NEVER claim!
+    let mut gpt = [0u8; 4096];
+    gpt[512..520].copy_from_slice(b"EFI PART");
+    assert!(!is_unpartitioned_or_wal_page0(&gpt));
+
+    // 4. Protective or legacy MBR partition table (0x55AA + non-zero partition type) -> NEVER claim!
+    let mut mbr = [0u8; 4096];
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    mbr[446 + 4] = 0xEE; // GPT protective partition type
+    assert!(!is_unpartitioned_or_wal_page0(&mbr));
+}

@@ -61,18 +61,48 @@ const DEV_STS_READY: u32 = 1 << 0;
 const DEV_STS_RESET_IN_PROGRESS: u32 = 1 << 3;
 const DEV_STS_FATAL_ERROR: u32 = 1 << 5;
 
-// Admin opcodes.
+// Admin opcodes & common descriptor flags.
 const AQ_OP_CREATE_SQ: u8 = 1;
 const AQ_OP_CREATE_CQ: u8 = 3;
 const AQ_OP_GET_FEATURE: u8 = 8;
 const AQ_OP_SET_FEATURE: u8 = 9;
+const AQ_FLAGS_CTRL_DATA: u8 = 1 << 1;
 
-// Admin feature IDs.
+// Admin feature IDs (`enum ena_admin_aq_feature_id`).
 const FEAT_DEVICE_ATTRIBUTES: u8 = 1;
 const FEAT_MAX_QUEUES_NUM: u8 = 2;
 const FEAT_LLQ: u8 = 4;
+const FEAT_RSS_HASH_FUNCTION: u8 = 10;
 const FEAT_RSS_IND_TABLE: u8 = 12;
 const FEAT_MTU: u8 = 14;
+const FEAT_RSS_HASH_INPUT: u8 = 18;
+
+// RSS hash functions (`BIT(enum ena_admin_hash_functions)`).
+const RSS_HASH_FUNC_TOEPLITZ: u32 = 1 << 1;
+const RSS_HASH_FUNC_CRC32: u32 = 1 << 2;
+
+// RSS flow hash input bitmask (`enum ena_admin_flow_hash_fields`).
+const RSS_HASH_L3_DA: u16 = 1 << 2;
+const RSS_HASH_L3_SA: u16 = 1 << 3;
+const RSS_HASH_L4_DP: u16 = 1 << 4;
+const RSS_HASH_L4_SP: u16 = 1 << 5;
+const RSS_HASH_L3_2TUPLE: u16 = RSS_HASH_L3_DA | RSS_HASH_L3_SA;
+const RSS_HASH_L3_L4_4TUPLE: u16 =
+    RSS_HASH_L3_DA | RSS_HASH_L3_SA | RSS_HASH_L4_DP | RSS_HASH_L4_SP;
+
+// Standard 40-byte Toeplitz RSS key (`10 * u32` words).
+const RSS_DEFAULT_TOEPLITZ_KEY: [u32; 10] = [
+    0x6d5a_56da,
+    0x255b_0ec2,
+    0x4167_253d,
+    0x43a3_8fb0,
+    0xd0ca_2bcb,
+    0xae7b_30b4,
+    0x77cb_2da3,
+    0x8030_f20c,
+    0x6a42_b73b,
+    0xbeac_01fa,
+];
 
 // Admin placement & completion policies.
 const PLACEMENT_HOST: u8 = 1;
@@ -1074,6 +1104,7 @@ pub struct EnaDevice {
     readless_mmio: bool,
     attrs: EnaDeviceAttributes,
     msix_enabled: bool,
+    rss_configured: bool,
 
     // Admin queue state.
     aq_virt: NonNull<EnaAdminAqEntry>,
@@ -1252,6 +1283,7 @@ impl EnaDevice {
                 max_mtu: 1500,
             },
             msix_enabled: false,
+            rss_configured: false,
             aq_virt: aq_raw.cast::<EnaAdminAqEntry>(),
             acq_virt: acq_raw.cast::<EnaAdminAcqEntry>(),
             aq_tail: 0,
@@ -1443,8 +1475,16 @@ impl EnaDevice {
             extra_queues.push(qp);
         }
 
-        if rx_cq_ids.len() > 1 && (ena.attrs.supported_features & (1 << FEAT_RSS_IND_TABLE)) != 0 {
-            let _ = ena.try_configure_rss_ind_table(&rx_cq_ids, pages);
+        if rx_cq_ids.len() > 1 {
+            if (ena.attrs.supported_features & (1 << FEAT_RSS_HASH_FUNCTION)) != 0 {
+                let _ = ena.try_configure_rss_hash_function(pages);
+            }
+            if (ena.attrs.supported_features & (1 << FEAT_RSS_HASH_INPUT)) != 0 {
+                let _ = ena.try_configure_rss_hash_input(pages);
+            }
+            if (ena.attrs.supported_features & (1 << FEAT_RSS_IND_TABLE)) != 0 {
+                ena.rss_configured = ena.try_configure_rss_ind_table(&rx_cq_ids, pages).is_ok();
+            }
         }
 
         Ok((ena, extra_queues))
@@ -1571,13 +1611,158 @@ impl EnaDevice {
         })
     }
 
+    /// Encodes the `SET_FEATURE(ENA_ADMIN_RSS_HASH_FUNCTION)` Admin Queue
+    /// command pointing at a 48-byte `ena_admin_feature_rss_flow_hash_control`
+    /// DMA buffer (used for Toeplitz keys) or zero control buffer (for CRC32).
+    pub(crate) fn build_rss_hash_func_set_cmd(
+        selected_func_mask: u32,
+        ctrl_phys: Option<PhysAddr>,
+        ctrl_len: u32,
+    ) -> EnaAdminAqEntry {
+        let mut cmd = EnaAdminAqEntry::default();
+        cmd.common.opcode = AQ_OP_SET_FEATURE;
+        if let Some(phys) = ctrl_phys {
+            cmd.common.flags = AQ_FLAGS_CTRL_DATA;
+            let ba = EnaCommonMemAddr::from_phys(phys);
+            cmd.data[0] = ba.mem_addr_low;
+            cmd.data[1] = u32::from(ba.mem_addr_high);
+            cmd.data[2] = ctrl_len;
+        }
+        cmd.data[3] = u32::from(FEAT_RSS_HASH_FUNCTION) << 8;
+        // `ena_admin_feature_rss_flow_hash_function`:
+        // data[4] = supported_func (0 on set), data[5] = selected_func, data[6] = init_val.
+        cmd.data[4] = 0;
+        cmd.data[5] = selected_func_mask;
+        cmd.data[6] = 0;
+        cmd
+    }
+
+    /// Encodes the `SET_FEATURE(ENA_ADMIN_RSS_INDIRECTION_TABLE_CONFIG)` Admin
+    /// Queue command matching `ena_com_indirect_table_set` (`CTRL_DATA` set,
+    /// `size` in `data[5]`, `inline_index = 0xFFFF_FFFF` in `data[6]`).
+    pub(crate) fn build_rss_ind_table_set_cmd(
+        tbl_phys: PhysAddr,
+        table_bytes: u32,
+        log2_size: u8,
+    ) -> EnaAdminAqEntry {
+        let ba = EnaCommonMemAddr::from_phys(tbl_phys);
+        let mut cmd = EnaAdminAqEntry::default();
+        cmd.common.opcode = AQ_OP_SET_FEATURE;
+        cmd.common.flags = AQ_FLAGS_CTRL_DATA;
+        cmd.data[0] = ba.mem_addr_low;
+        cmd.data[1] = u32::from(ba.mem_addr_high);
+        cmd.data[2] = table_bytes;
+        cmd.data[3] = u32::from(FEAT_RSS_IND_TABLE) << 8;
+        // `ena_admin_feature_rss_ind_table`:
+        // data[4] = min_size(lo) | max_size(hi) (ignored on set),
+        // data[5] = size(lo) | reserved(hi),
+        // data[6] = inline_index (0xFFFF_FFFF = full control_buffer load).
+        cmd.data[4] = 0;
+        cmd.data[5] = u32::from(log2_size);
+        cmd.data[6] = 0xFFFF_FFFF;
+        cmd
+    }
+
+    fn try_configure_rss_hash_function<P: PageProvider>(
+        &mut self,
+        pages: &mut P,
+    ) -> Result<(), EnaError> {
+        let resp = self.get_feature(FEAT_RSS_HASH_FUNCTION, 0)?;
+        let supported = resp.data[0];
+        if (supported & RSS_HASH_FUNC_TOEPLITZ) != 0 {
+            // `ena_admin_feature_rss_flow_hash_control`:
+            // word 0 = key_parts (10), word 1 = reserved (0), words 2..12 = 40B Toeplitz key.
+            let (buf_virt, buf_phys) = pages.alloc_pages(1).ok_or(EnaError::OutOfMemory)?;
+            // SAFETY: Freshly allocated 4 KiB DMA page holds 48-byte Toeplitz key struct.
+            unsafe {
+                ptr::write_bytes(buf_virt.as_ptr(), 0, PAGE_SIZE_4K as usize);
+                let words = buf_virt.as_ptr().cast::<u32>();
+                ptr::write_volatile(words, RSS_DEFAULT_TOEPLITZ_KEY.len() as u32);
+                ptr::write_volatile(words.add(1), 0u32);
+                for (i, &w) in RSS_DEFAULT_TOEPLITZ_KEY.iter().enumerate() {
+                    ptr::write_volatile(words.add(2 + i), w);
+                }
+            }
+            fence(Ordering::Release);
+            let cmd = Self::build_rss_hash_func_set_cmd(RSS_HASH_FUNC_TOEPLITZ, Some(buf_phys), 48);
+            self.exec_admin_cmd(cmd)?;
+            return Ok(());
+        }
+        if (supported & RSS_HASH_FUNC_CRC32) != 0 {
+            let cmd = Self::build_rss_hash_func_set_cmd(RSS_HASH_FUNC_CRC32, None, 0);
+            self.exec_admin_cmd(cmd)?;
+            return Ok(());
+        }
+        Ok(())
+    }
+
+    fn try_configure_rss_hash_input<P: PageProvider>(
+        &mut self,
+        pages: &mut P,
+    ) -> Result<(), EnaError> {
+        // `struct ena_admin_feature_rss_hash_control`:
+        // 4 arrays of 16 `ena_admin_proto_input` (4 bytes each) = 256 bytes.
+        const CTRL_BYTES: u32 = 256;
+        let (buf_virt, buf_phys) = pages.alloc_pages(1).ok_or(EnaError::OutOfMemory)?;
+        // SAFETY: Freshly allocated 4 KiB DMA page.
+        unsafe {
+            ptr::write_bytes(buf_virt.as_ptr(), 0, PAGE_SIZE_4K as usize);
+        }
+        fence(Ordering::Release);
+
+        let ba = EnaCommonMemAddr::from_phys(buf_phys);
+        let mut get_cmd = EnaAdminAqEntry::default();
+        get_cmd.common.opcode = AQ_OP_GET_FEATURE;
+        get_cmd.common.flags = AQ_FLAGS_CTRL_DATA;
+        get_cmd.data[0] = ba.mem_addr_low;
+        get_cmd.data[1] = u32::from(ba.mem_addr_high);
+        get_cmd.data[2] = CTRL_BYTES;
+        get_cmd.data[3] = u32::from(FEAT_RSS_HASH_INPUT) << 8;
+        self.exec_admin_cmd(get_cmd)?;
+        fence(Ordering::Acquire);
+
+        // Configure 4-tuple hashing for TCP4 (0), UDP4 (1), TCP6 (2), UDP6 (3)
+        // and 2-tuple L3 hashing for IP4 (4) and IP6 (5), masked by hardware support.
+        const DESIRED: [(usize, u16); 6] = [
+            (0, RSS_HASH_L3_L4_4TUPLE),
+            (1, RSS_HASH_L3_L4_4TUPLE),
+            (2, RSS_HASH_L3_L4_4TUPLE),
+            (3, RSS_HASH_L3_L4_4TUPLE),
+            (4, RSS_HASH_L3_2TUPLE),
+            (5, RSS_HASH_L3_2TUPLE),
+        ];
+        // SAFETY: `buf_virt` holds 64 `u32` words (`supported_fields[0..16]`,
+        // `selected_fields[16..32]`).
+        unsafe {
+            let words = buf_virt.as_ptr().cast::<u32>();
+            for &(proto, want) in &DESIRED {
+                let sup = (ptr::read_volatile(words.add(proto)) & 0xFFFF) as u16;
+                let chosen = want & sup;
+                if chosen != 0 {
+                    ptr::write_volatile(words.add(16 + proto), u32::from(chosen));
+                }
+            }
+        }
+        fence(Ordering::Release);
+
+        let mut set_cmd = EnaAdminAqEntry::default();
+        set_cmd.common.opcode = AQ_OP_SET_FEATURE;
+        set_cmd.common.flags = AQ_FLAGS_CTRL_DATA;
+        set_cmd.data[0] = ba.mem_addr_low;
+        set_cmd.data[1] = u32::from(ba.mem_addr_high);
+        set_cmd.data[2] = CTRL_BYTES;
+        set_cmd.data[3] = u32::from(FEAT_RSS_HASH_INPUT) << 8;
+        self.exec_admin_cmd(set_cmd)?;
+        Ok(())
+    }
+
     fn try_configure_rss_ind_table<P: PageProvider>(
         &mut self,
         rx_cq_ids: &[u16],
         pages: &mut P,
     ) -> Result<(), EnaError> {
         let info = self.get_feature(FEAT_RSS_IND_TABLE, 0)?;
-        // `ena_admin_feature_rss_ind_table`: word 0 = `min_size: u16` (lo) | `size: u16` (hi).
+        // `ena_admin_feature_rss_ind_table`: word 0 = `min_size: u16` (lo) | `max_size: u16` (hi).
         let min_log2 = (info.data[0] & 0xFFFF).clamp(1, 10) as u8;
         let max_log2 = ((info.data[0] >> 16) & 0xFFFF).clamp(u32::from(min_log2), 10) as u8;
         let entries = 1usize << max_log2; // <= 1024 entries = <= 4096 bytes
@@ -1593,17 +1778,7 @@ impl EnaDevice {
         }
         fence(Ordering::Release);
 
-        let ba = EnaCommonMemAddr::from_phys(tbl_phys);
-        let mut cmd = EnaAdminAqEntry::default();
-        cmd.common.opcode = AQ_OP_SET_FEATURE;
-        cmd.data[0] = ba.mem_addr_low;
-        cmd.data[1] = u32::from(ba.mem_addr_high);
-        cmd.data[2] = (entries * 4) as u32;
-        cmd.data[3] = u32::from(FEAT_RSS_IND_TABLE) << 8;
-        // `u.ind_table.size` occupies bits 16..32 of `data[4]`; `inline_index = 0xFFFF_FFFF`
-        // requests a full indirection-table load from `control_buffer`.
-        cmd.data[4] = u32::from(max_log2) << 16;
-        cmd.data[5] = 0xFFFF_FFFF;
+        let cmd = Self::build_rss_ind_table_set_cmd(tbl_phys, (entries * 4) as u32, max_log2);
         self.exec_admin_cmd(cmd)?;
         Ok(())
     }
@@ -1883,6 +2058,12 @@ impl EnaDevice {
     #[inline]
     pub const fn msix_enabled(&self) -> bool {
         self.msix_enabled
+    }
+
+    /// Returns `true` if multi-queue hardware RSS indirection was accepted by ENA firmware.
+    #[inline]
+    pub const fn rss_configured(&self) -> bool {
+        self.rss_configured
     }
 
     /// Returns `true` if the RX completion queue has an unconsumed packet.

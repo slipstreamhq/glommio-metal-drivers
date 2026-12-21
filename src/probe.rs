@@ -53,6 +53,28 @@ pub const DEFAULT_MAX_SCRATCH_BLOCK_BYTES: u64 = 32 * 1024 * 1024;
 /// FUA pipelines and group-commit WAL batches).
 pub const DEFAULT_NVME_DMA_PAGES: usize = 128;
 
+/// Returns `true` if the first 4 KiB page (`LBA 0..8`) of a block volume has
+/// neither a GPT header (`"EFI PART"` at LBA 1) nor a populated MBR partition
+/// table (`0x55 0xAA` with any non-zero partition type entry).
+///
+/// Used by [`MetalDevices::probe_with_policy`] to safely claim raw unformatted
+/// or WAL-formatted secondary NVMe drives (such as AWS EC2 NVMe Instance Store
+/// on `c5d`/`i4i`/`.metal`) while never touching GPT/MBR UEFI boot volumes.
+pub fn is_unpartitioned_or_wal_page0(page0: &[u8; 4096]) -> bool {
+    if &page0[512..520] == b"EFI PART" {
+        return false;
+    }
+    if page0[510] == 0x55 && page0[511] == 0xAA {
+        for slot in 0..4usize {
+            let part_type = page0[446 + slot * 16 + 4];
+            if part_type != 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Collects every non-zero 32-bit and 64-bit memory-mapped PCIe BAR `(base, size)`
 /// from `devices`.
 ///
@@ -624,6 +646,10 @@ pub struct ProbeConfig {
     /// discovered and reserves one secondary queue + 4 KiB DMA page as a
     /// zero-allocation, lock-free [`NvmeCrashSink`] on the final block page.
     pub reserve_crash_nvme_queue: bool,
+    /// When `true` (default), NVMe namespaces larger than `max_block_bytes`
+    /// (such as AWS EC2 local NVMe Instance Store volumes) are also eligible
+    /// if inspecting Page 0 confirms no GPT or MBR partition table is present.
+    pub allow_unpartitioned_nvme: bool,
 }
 
 impl Default for ProbeConfig {
@@ -638,6 +664,7 @@ impl Default for ProbeConfig {
             dedicated_io_core_threshold: DEFAULT_DEDICATED_IO_CORE_THRESHOLD,
             watchdog_heartbeat_secs: None,
             reserve_crash_nvme_queue: true,
+            allow_unpartitioned_nvme: true,
         }
     }
 }
@@ -695,6 +722,14 @@ impl ProbeConfig {
         self
     }
 
+    /// Controls whether NVMe namespaces larger than `max_block_bytes` may be
+    /// claimed after verifying Page 0 has no GPT/MBR partition table (default `true`).
+    #[inline]
+    pub const fn with_allow_unpartitioned_nvme(mut self, allow: bool) -> Self {
+        self.allow_unpartitioned_nvme = allow;
+        self
+    }
+
     #[inline]
     fn accepts_block_capacity(&self, bytes: u64) -> bool {
         bytes >= self.min_block_bytes && self.max_block_bytes.is_none_or(|max| bytes <= max)
@@ -728,6 +763,8 @@ pub struct MetalDevices {
     pub rng_hardware_seeded: bool,
     /// AWS ENA TX placement mode (`LlqBar2` or `HostMemory`) if an ENA NIC was claimed.
     pub ena_tx_placement: Option<EnaTxPlacement>,
+    /// `true` if AWS ENA multi-queue hardware RSS indirection was configured.
+    pub ena_rss_configured: bool,
 }
 
 impl MetalDevices {
@@ -761,6 +798,7 @@ impl MetalDevices {
         let rng_hardware_seeded =
             unsafe { Self::probe_rng(access, devices, direct_map, pages, &mut rng_entropy) };
         let mut ena_tx_placement = None;
+        let mut ena_rss_configured = false;
 
         // Pass 2: Single-queue network interface (prefer AWS ENA over VirtIO-Net).
         let nic: Option<MetalNic> = {
@@ -783,6 +821,7 @@ impl MetalDevices {
                     routes,
                     &mut rng_entropy,
                     &mut ena_tx_placement,
+                    &mut ena_rss_configured,
                 )
             };
             primary
@@ -808,6 +847,7 @@ impl MetalDevices {
             rng_entropy,
             rng_hardware_seeded,
             ena_tx_placement,
+            ena_rss_configured,
         }
     }
 
@@ -878,6 +918,7 @@ impl MetalDevices {
         let rng_hardware_seeded =
             unsafe { Self::probe_rng(access, devices, direct_map, pages, &mut rng_entropy) };
         let mut ena_tx_placement = None;
+        let mut ena_rss_configured = false;
 
         let (nic, extra_nics) = {
             // SAFETY: Caller guarantees mapped MMIO BARs and valid IDT stubs for `slot_to_vector`.
@@ -891,6 +932,7 @@ impl MetalDevices {
                     &plan.net_msix_routes,
                     &mut rng_entropy,
                     &mut ena_tx_placement,
+                    &mut ena_rss_configured,
                 )
             };
             if let Some(ref primary_nic) = primary {
@@ -932,6 +974,7 @@ impl MetalDevices {
             rng_entropy,
             rng_hardware_seeded,
             ena_tx_placement,
+            ena_rss_configured,
         }
     }
 
@@ -968,6 +1011,7 @@ impl MetalDevices {
         msix_routes: &[MsixRoute],
         rng_entropy: &mut u64,
         ena_tx_placement: &mut Option<EnaTxPlacement>,
+        ena_rss_configured: &mut bool,
     ) -> (Option<MetalNic>, Vec<MetalNic>) {
         for dev in devices {
             if EnaDevice::matches(dev) {
@@ -983,6 +1027,7 @@ impl MetalDevices {
                     )
                 } {
                     *ena_tx_placement = Some(ena.tx_placement());
+                    *ena_rss_configured = ena.rss_configured();
                     let mac = ena.mac_address();
                     *rng_entropy ^= u64::from_le_bytes([
                         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0x5A, 0xA5,
@@ -1068,10 +1113,34 @@ impl MetalDevices {
                     let ns = ctrl.namespace();
                     let lba_ok =
                         ns.lba_size > 0 && (PAGE_SIZE_4K as usize).is_multiple_of(ns.lba_size);
-                    if lba_ok && cfg.accepts_block_capacity(ns.capacity_bytes()) {
+                    let size_ok = cfg.accepts_block_capacity(ns.capacity_bytes());
+                    let check_raw_nvme = !size_ok
+                        && cfg.allow_unpartitioned_nvme
+                        && ns.capacity_bytes() >= cfg.min_block_bytes;
+                    if lba_ok && (size_ok || check_raw_nvme) {
                         let mut qs = ctrl.take_io_queues();
                         let queue_count = qs.len();
-                        if let Some(primary) = qs.pop()
+                        let mut raw_safe = size_ok;
+                        if check_raw_nvme
+                            && let Some(probe_q) = qs.last_mut()
+                            && let Some((probe_virt, probe_phys)) = pages.alloc_pages(1)
+                        {
+                            let lbas_per_page = (PAGE_SIZE_4K as usize / ns.lba_size) as u16;
+                            if probe_q.read_page_dma(0, probe_phys, lbas_per_page).is_ok() {
+                                let mut page0 = [0u8; 4096];
+                                // SAFETY: NVMe controller DMA-wrote 4 KiB into `probe_virt`.
+                                unsafe {
+                                    ptr::copy_nonoverlapping(
+                                        probe_virt.as_ptr(),
+                                        page0.as_mut_ptr(),
+                                        4096,
+                                    );
+                                }
+                                raw_safe = is_unpartitioned_or_wal_page0(&page0);
+                            }
+                        }
+                        if raw_safe
+                            && let Some(primary) = qs.pop()
                             && let Some((dma_virt, dma_phys)) = pages.alloc_pages(dma_pages)
                         {
                             // Zero the DMA ring once at init so `dma_dirty_len` starts at 0.

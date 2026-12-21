@@ -59,7 +59,7 @@ pub use crate::{
     },
     probe::{
         DEFAULT_MAX_SCRATCH_BLOCK_BYTES, DEFAULT_NVME_DMA_PAGES, MetalBlockDevice, MetalBlockError,
-        MetalDevices, ProbeConfig, collect_pci_mmio_ranges,
+        MetalDevices, ProbeConfig, collect_pci_mmio_ranges, is_unpartitioned_or_wal_page0,
     },
     topology::{
         DEFAULT_DEDICATED_IO_CORE_THRESHOLD, HardwareIoCaps, IoTopologyPlan, IoTopologyPolicy,
