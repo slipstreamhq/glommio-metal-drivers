@@ -50,8 +50,9 @@ use crate::{
 pub const DEFAULT_MAX_SCRATCH_BLOCK_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Default number of 4 KiB DMA ring pages reserved for pipelined NVMe page I/O
-/// (`32` pages = `128 KiB`, supporting full `QD=32` group-commit WAL batches).
-pub const DEFAULT_NVME_DMA_PAGES: usize = 32;
+/// (`128` pages = `512 KiB`, supporting deep `QD=32..=128` continuous rolling
+/// FUA pipelines and group-commit WAL batches).
+pub const DEFAULT_NVME_DMA_PAGES: usize = 128;
 
 /// Collects every non-zero 32-bit and 64-bit memory-mapped PCIe BAR `(base, size)`
 /// from `devices`.
@@ -129,6 +130,9 @@ pub enum MetalBlockDevice {
         dma_phys: PhysAddr,
         /// Number of 4 KiB pages in the DMA ring.
         dma_pages: usize,
+        /// Per-slot high-water dirty byte length (`0..=4096`) so small WAL
+        /// frames skip redundant 4 KiB zero-fills while preserving full zero-padding.
+        dma_dirty_len: Vec<u16>,
         /// Round-robin next DMA page slot.
         dma_slot: usize,
         /// Total I/O queues created on the NVMe controller.
@@ -145,7 +149,41 @@ pub enum MetalBlockDevice {
     },
 }
 
+// SAFETY: Each `MetalBlockDevice` exclusively owns its queue pair (`NvmeIoQueue`
+// or `VirtioBlk`) and its DMA ring pages (and is `!Sync`), so moving a device
+// to its dedicated worker core is safe.
+unsafe impl Send for MetalBlockDevice {}
+
 impl MetalBlockDevice {
+    /// Wraps a detached per-core [`NvmeIoQueue`] (for example from
+    /// [`MetalDevices::extra_nvme_queues`]) in its own lock-free
+    /// [`MetalBlockDevice`] backed by `dma_pages` pre-zeroed 4 KiB DMA pages.
+    pub fn from_nvme_queue<P: PageProvider>(
+        queue: NvmeIoQueue,
+        pages: &mut P,
+        dma_pages: usize,
+        label: String,
+    ) -> Option<Self> {
+        let dma_pages = dma_pages.max(1);
+        let (dma_virt, dma_phys) = pages.alloc_pages(dma_pages)?;
+        // SAFETY: Exclusively owned contiguous `dma_pages * 4 KiB` DMA ring.
+        unsafe {
+            ptr::write_bytes(dma_virt.as_ptr(), 0, dma_pages * PAGE_SIZE_4K as usize);
+        }
+        let namespace = queue.namespace();
+        Some(Self::Nvme {
+            queue,
+            namespace,
+            dma_virt,
+            dma_phys,
+            dma_pages,
+            dma_dirty_len: alloc::vec![0u16; dma_pages],
+            dma_slot: 0,
+            queue_count: 1,
+            label,
+        })
+    }
+
     /// Total capacity of the block volume in bytes.
     #[inline]
     pub const fn capacity_bytes(&self) -> u64 {
@@ -227,6 +265,7 @@ impl MetalBlockDevice {
                 dma_virt,
                 dma_phys,
                 dma_pages,
+                dma_dirty_len,
                 dma_slot,
                 ..
             } => {
@@ -244,17 +283,22 @@ impl MetalBlockDevice {
                 let slot = *dma_slot % (*dma_pages).max(1);
                 *dma_slot = (*dma_slot + 1) % (*dma_pages).max(1);
                 let off = slot * page_bytes;
-                // SAFETY: Exclusive 4 KiB DMA page slot inside `dma_virt`.
+                let prev_dirty = usize::from(dma_dirty_len[slot]);
+                // SAFETY: Exclusive 4 KiB DMA page slot inside `dma_virt`;
+                // bytes `[prev_dirty..page_bytes]` are already zeroed.
                 unsafe {
                     let dst = dma_virt.as_ptr().add(off);
-                    ptr::write_bytes(dst, 0, page_bytes);
                     ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+                    if prev_dirty > data.len() {
+                        ptr::write_bytes(dst.add(data.len()), 0, prev_dirty - data.len());
+                    }
                 }
+                dma_dirty_len[slot] = data.len() as u16;
                 let slot_phys = PhysAddr::new(dma_phys.as_u64() + off as u64);
 
-                queue.enqueue_write_page_dma(start_lba, slot_phys, lbas_per_page as u16)?;
-                queue.enqueue_flush()?;
-                let _ = queue.drain_all()?;
+                // Single-command NVMe FUA write commits straight to non-volatile
+                // media without a trailing FLUSH round-trip.
+                queue.write_page_dma_fua(start_lba, slot_phys, lbas_per_page as u16)?;
                 Ok(())
             }
             Self::Virtio { blk, .. } => {
@@ -272,7 +316,7 @@ impl MetalBlockDevice {
 
     /// Writes a batch of `(page_index, payload)` entries (each payload at most
     /// 4096 bytes, zero-padded to a 4 KiB page) with group-commit pipelining
-    /// and a single durable device flush per DMA ring batch (up to `QD=32`
+    /// and a single durable device flush per DMA ring batch (up to `QD=128`
     /// pages per single NVMe submission-queue doorbell ring).
     pub fn write_pages_and_flush(&mut self, pages: &[(u64, &[u8])]) -> Result<(), MetalBlockError> {
         if pages.is_empty() {
@@ -296,6 +340,7 @@ impl MetalBlockDevice {
                 dma_virt,
                 dma_phys,
                 dma_pages,
+                dma_dirty_len,
                 dma_slot,
                 ..
             } => {
@@ -317,12 +362,16 @@ impl MetalBlockDevice {
                             return Err(MetalBlockError::OutOfBounds);
                         }
                         let off = i * page_bytes;
+                        let prev_dirty = usize::from(dma_dirty_len[i]);
                         // SAFETY: Exclusive 4 KiB DMA page slot `i < dma_pages`.
                         unsafe {
                             let dst = dma_virt.as_ptr().add(off);
-                            ptr::write_bytes(dst, 0, page_bytes);
                             ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+                            if prev_dirty > data.len() {
+                                ptr::write_bytes(dst.add(data.len()), 0, prev_dirty - data.len());
+                            }
                         }
+                        dma_dirty_len[i] = data.len() as u16;
                         let slot_phys = PhysAddr::new(dma_phys.as_u64() + off as u64);
                         queue.enqueue_write_page_dma(start_lba, slot_phys, lbas_per_page as u16)?;
                     }
@@ -348,6 +397,143 @@ impl MetalBlockDevice {
         }
     }
 
+    /// Writes `pages` using a rolling continuous NVMe Force Unit Access (`FUA`)
+    /// pipeline that keeps up to `max_qd` (clamped to `dma_pages` and hardware
+    /// queue depth) durable 4 KiB writes continuously in flight without draining
+    /// the queue to empty between batches.
+    pub fn write_pages_pipelined_fua(
+        &mut self,
+        pages: &[(u64, &[u8])],
+        max_qd: usize,
+    ) -> Result<(), MetalBlockError> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        let page_bytes = PAGE_SIZE_4K as usize;
+        let total_pages = self.page_count();
+        for &(page_idx, data) in pages {
+            if data.len() > page_bytes {
+                return Err(MetalBlockError::InvalidSize);
+            }
+            if page_idx >= total_pages {
+                return Err(MetalBlockError::OutOfBounds);
+            }
+        }
+
+        match self {
+            Self::Nvme {
+                queue,
+                namespace,
+                dma_virt,
+                dma_phys,
+                dma_pages,
+                dma_dirty_len,
+                dma_slot,
+                ..
+            } => {
+                let lbas_per_page = (page_bytes / namespace.lba_size) as u64;
+                let window = max_qd
+                    .max(1)
+                    .min(*dma_pages)
+                    .min(usize::from(queue.max_queue_depth()))
+                    .min(255)
+                    .min(pages.len());
+
+                let mut free_slots = [0u16; 256];
+                for (i, slot) in free_slots.iter_mut().take(window).enumerate() {
+                    *slot = i as u16;
+                }
+                let mut free_top = window;
+                let mut slot_by_cid = [u16::MAX; 256];
+                let mut comp_buf = [crate::nvme::NvmeCompletion {
+                    cid: 0,
+                    dw0: 0,
+                    status_code: 0,
+                }; 64];
+
+                let mut next_idx = 0usize;
+                let mut first_err: Option<MetalBlockError> = None;
+
+                while next_idx < pages.len() || queue.in_flight() > 0 {
+                    while next_idx < pages.len() && free_top > 0 && first_err.is_none() {
+                        free_top -= 1;
+                        let slot = usize::from(free_slots[free_top]);
+                        let (page_idx, data) = pages[next_idx];
+                        let start_lba = page_idx
+                            .checked_mul(lbas_per_page)
+                            .ok_or(MetalBlockError::OutOfBounds)?;
+                        if start_lba
+                            .checked_add(lbas_per_page)
+                            .is_none_or(|end| end > namespace.lba_count)
+                        {
+                            first_err = Some(MetalBlockError::OutOfBounds);
+                            free_slots[free_top] = slot as u16;
+                            free_top += 1;
+                            next_idx = pages.len();
+                            break;
+                        }
+                        let off = slot * page_bytes;
+                        let prev_dirty = usize::from(dma_dirty_len[slot]);
+                        // SAFETY: Exclusive 4 KiB DMA slot `slot < dma_pages`.
+                        unsafe {
+                            let dst = dma_virt.as_ptr().add(off);
+                            ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+                            if prev_dirty > data.len() {
+                                ptr::write_bytes(dst.add(data.len()), 0, prev_dirty - data.len());
+                            }
+                        }
+                        dma_dirty_len[slot] = data.len() as u16;
+                        let slot_phys = PhysAddr::new(dma_phys.as_u64() + off as u64);
+                        match queue.enqueue_write_page_dma_fua(
+                            start_lba,
+                            slot_phys,
+                            lbas_per_page as u16,
+                        ) {
+                            Ok(cid) => {
+                                slot_by_cid[usize::from(cid & 0xFF)] = slot as u16;
+                                next_idx += 1;
+                            }
+                            Err(e) => {
+                                first_err = Some(MetalBlockError::Nvme(e));
+                                free_slots[free_top] = slot as u16;
+                                free_top += 1;
+                                next_idx = pages.len();
+                                break;
+                            }
+                        }
+                    }
+
+                    queue.submit_queued();
+                    if queue.in_flight() == 0 {
+                        break;
+                    }
+                    let n = queue.wait_completions(&mut comp_buf)?;
+                    for c in &comp_buf[..n] {
+                        let key = usize::from(c.cid & 0xFF);
+                        let slot = slot_by_cid[key];
+                        slot_by_cid[key] = u16::MAX;
+                        if slot != u16::MAX {
+                            free_slots[free_top] = slot;
+                            free_top += 1;
+                        }
+                        if first_err.is_none()
+                            && let Err(e) = c.into_result()
+                        {
+                            first_err = Some(MetalBlockError::Nvme(e));
+                            next_idx = pages.len();
+                        }
+                    }
+                }
+                *dma_slot = 0;
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+                Ok(())
+            }
+            Self::Virtio { .. } => self.write_pages_and_flush(pages),
+        }
+    }
+
     /// Reads 4 KiB page `page_index` into `out`.
     pub fn read_page(
         &mut self,
@@ -366,6 +552,7 @@ impl MetalBlockDevice {
                 dma_virt,
                 dma_phys,
                 dma_pages,
+                dma_dirty_len,
                 dma_slot,
                 ..
             } => {
@@ -382,6 +569,7 @@ impl MetalBlockDevice {
 
                 let slot = *dma_slot % (*dma_pages).max(1);
                 *dma_slot = (*dma_slot + 1) % (*dma_pages).max(1);
+                dma_dirty_len[slot] = page_bytes as u16;
                 let off = slot * page_bytes;
                 let slot_phys = PhysAddr::new(dma_phys.as_u64() + off as u64);
                 queue.read_page_dma(start_lba, slot_phys, lbas_per_page as u16)?;
@@ -883,7 +1071,7 @@ impl MetalDevices {
         let mut extra_nvme_queues: Vec<NvmeIoQueue> = Vec::new();
         let mut crash_sink: Option<NvmeCrashSink> = None;
         let desired_queues = if cfg.reserve_crash_nvme_queue {
-            desired_nvme_queues.max(2)
+            desired_nvme_queues.max(1).saturating_add(1)
         } else {
             desired_nvme_queues.max(1)
         };
@@ -904,6 +1092,15 @@ impl MetalDevices {
                         if let Some(primary) = qs.pop()
                             && let Some((dma_virt, dma_phys)) = pages.alloc_pages(dma_pages)
                         {
+                            // Zero the DMA ring once at init so `dma_dirty_len` starts at 0.
+                            // SAFETY: Exclusively owned contiguous `dma_pages * 4 KiB` DMA buffer.
+                            unsafe {
+                                ptr::write_bytes(
+                                    dma_virt.as_ptr(),
+                                    0,
+                                    dma_pages * PAGE_SIZE_4K as usize,
+                                );
+                            }
                             if cfg.reserve_crash_nvme_queue
                                 && let Some(crash_q) = qs.pop()
                                 && let Some((crash_virt, crash_phys)) = pages.alloc_pages(1)
@@ -927,6 +1124,7 @@ impl MetalDevices {
                                 dma_virt,
                                 dma_phys,
                                 dma_pages,
+                                dma_dirty_len: alloc::vec![0u16; dma_pages],
                                 dma_slot: 0,
                                 queue_count,
                                 label,

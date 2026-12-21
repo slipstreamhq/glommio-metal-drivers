@@ -727,6 +727,7 @@ fn probe_collect_mmio_ranges_and_block_device_bounds() {
         dma_virt: NonNull::new(dma_ring.as_mut_ptr()).unwrap(),
         dma_phys: PhysAddr::new(0x40_0000),
         dma_pages: 4,
+        dma_dirty_len: vec![0u16; 4],
         dma_slot: 0,
         queue_count: 4,
         label: alloc::string::String::from("test-nvme"),
@@ -1252,4 +1253,102 @@ fn virtio_rx_lazy_doorbell_coalesces_until_threshold_or_force_flush() {
     // 17th refill is pending; force-flushing before `HLT` emits the 2nd doorbell.
     rx.flush_doorbell_force_for_test();
     assert_eq!(rx.doorbell_rings_for_test(), 2);
+}
+
+#[test]
+fn nvme_deep_qd256_fua_writes_encode_cdw12_bit30_and_wrap_cleanly() {
+    use crate::{
+        NVM_RW_FUA, NVME_IO_QUEUE_DEPTH, NvmeCompletion, NvmeCqe, NvmeIoQueue, NvmeNamespaceInfo,
+        NvmeSqe,
+    };
+
+    let depth = NVME_IO_QUEUE_DEPTH;
+    assert_eq!(depth, 256);
+    let mut sq = vec![NvmeSqe::default(); usize::from(depth)];
+    let mut cq = vec![NvmeCqe::default(); usize::from(depth)];
+    let mut bounce = vec![0u8; 4096];
+    let mut sq_db_mem = 0u32;
+    let mut cq_db_mem = 0u32;
+
+    let ns = NvmeNamespaceInfo {
+        nsid: 1,
+        lba_count: 16_384,
+        lba_size: 512,
+    };
+    let mut q = unsafe {
+        NvmeIoQueue::from_raw_for_test(
+            1,
+            depth,
+            NonNull::new(sq.as_mut_ptr()).unwrap(),
+            NonNull::new(cq.as_mut_ptr()).unwrap(),
+            (&raw mut sq_db_mem).expose_provenance(),
+            (&raw mut cq_db_mem).expose_provenance(),
+            ns,
+            NonNull::new(bounce.as_mut_ptr()).unwrap(),
+        )
+    };
+    assert_eq!(q.max_queue_depth(), 255);
+
+    // Enqueue 128 FUA writes in one doorbell ring and verify CDW12 FUA bit 30.
+    let mut cids = alloc::vec::Vec::new();
+    for i in 0..128u64 {
+        let cid = q
+            .enqueue_write_page_dma_fua(i * 8, PhysAddr::new(0x100_0000 + i * 4096), 8)
+            .expect("enqueue fua");
+        cids.push(cid);
+        assert_ne!(sq[i as usize].cdw12 & NVM_RW_FUA, 0);
+        assert_eq!(sq[i as usize].cdw12 & 0xFFFF, 7);
+    }
+    q.submit_queued();
+    assert_eq!(sq_db_mem, 128);
+    assert_eq!(q.in_flight(), 128);
+
+    // Publish all 128 completions with phase=1 and reap in two 64-entry batches.
+    for (idx, &cid) in cids.iter().enumerate() {
+        cq[idx] = NvmeCqe {
+            dw0: 0,
+            dw1: 0,
+            sq_head: (idx + 1) as u16,
+            sq_id: 1,
+            cid,
+            status: 1, // phase=1, status=0
+        };
+    }
+    let mut buf = [NvmeCompletion {
+        cid: 0,
+        dw0: 0,
+        status_code: 0,
+    }; 64];
+    assert_eq!(q.wait_completions(&mut buf).unwrap(), 64);
+    assert_eq!(q.wait_completions(&mut buf).unwrap(), 64);
+    assert_eq!(q.in_flight(), 0);
+    assert_eq!(cq_db_mem, 128);
+}
+
+#[cfg(feature = "metal-net")]
+#[test]
+fn shared_ip_config_publishes_and_deduplicates_arp_peers_lock_free() {
+    use smoltcp::wire::Ipv4Address;
+
+    use crate::SharedIpConfig;
+
+    let shared = SharedIpConfig::new();
+    let gw = Ipv4Address::new(10, 0, 2, 2);
+    let mac1 = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+    let mac2 = [0x52, 0x54, 0x00, 0x12, 0x34, 0x99];
+
+    assert_eq!(shared.arp_version(), 0);
+    assert!(shared.publish_arp(gw, mac1));
+    assert_eq!(shared.arp_version(), 1);
+    // Duplicate publish is a zero-write no-op.
+    assert!(!shared.publish_arp(gw, mac1));
+    assert_eq!(shared.arp_version(), 1);
+    // MAC change updates in place and bumps version.
+    assert!(shared.publish_arp(gw, mac2));
+    assert_eq!(shared.arp_version(), 2);
+
+    let (ver, entries, count) = shared.arp_snapshot();
+    assert_eq!(ver, 2);
+    assert_eq!(count, 1);
+    assert_eq!(entries[0], (gw, mac2));
 }

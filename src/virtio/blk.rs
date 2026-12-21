@@ -56,6 +56,11 @@ pub struct VirtioBlk {
     data_phys: PhysAddr,
 }
 
+// SAFETY: `VirtioBlk` exclusively owns its virtqueue rings and DMA bounce
+// pages (and is `!Sync`), so transferring ownership to a dedicated worker core
+// is safe.
+unsafe impl Send for VirtioBlk {}
+
 impl VirtioBlk {
     /// Returns `true` if `dev` is a VirtIO block PCI device (modern or transitional).
     #[inline]

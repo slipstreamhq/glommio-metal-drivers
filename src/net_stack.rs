@@ -33,6 +33,7 @@ use smoltcp::{
         Config as IfaceConfig, Interface, PollIngressSingleResult, PollResult, SocketHandle,
         SocketSet,
     },
+    phy::{self, Device, DeviceCapabilities, Medium},
     socket::{
         dhcpv4::{self, Event as DhcpEvent},
         udp::{
@@ -58,12 +59,42 @@ const MAX_INGRESS_BURST: usize = 64;
 /// coalesced TX doorbell write.
 const MAX_EGRESS_BURST: usize = 64;
 
-/// Lock-free single-writer / multi-reader IPv4 configuration shared between
-/// Core 0's DHCPv4/primary [`MetalNetStack`] and secondary per-core RSS
-/// [`MetalNetStack`] workers in [`MetalNetPool`].
+/// Number of lock-free peer ARP `(IPv4, MAC)` entries shared across RSS cores.
+const SHARED_ARP_SLOTS: usize = 8;
+
+#[inline]
+const fn pack_mac_valid(mac: [u8; 6]) -> u64 {
+    (1u64 << 48)
+        | (mac[0] as u64)
+        | ((mac[1] as u64) << 8)
+        | ((mac[2] as u64) << 16)
+        | ((mac[3] as u64) << 24)
+        | ((mac[4] as u64) << 32)
+        | ((mac[5] as u64) << 40)
+}
+
+#[inline]
+const fn unpack_mac_valid(packed: u64) -> Option<[u8; 6]> {
+    if (packed & (1u64 << 48)) == 0 {
+        return None;
+    }
+    Some([
+        packed as u8,
+        (packed >> 8) as u8,
+        (packed >> 16) as u8,
+        (packed >> 24) as u8,
+        (packed >> 32) as u8,
+        (packed >> 40) as u8,
+    ])
+}
+
+/// Lock-free single-writer / multi-reader IPv4 configuration plus peer ARP
+/// table shared between Core 0's DHCPv4/primary [`MetalNetStack`] and secondary
+/// per-core RSS [`MetalNetStack`] workers in [`MetalNetPool`].
 ///
-/// Uses an even/odd seqlock version counter so secondary cores check for lease
-/// updates in a single atomic load (~1 ns) with zero locks and zero allocation.
+/// Uses an even/odd seqlock version counter for IPv4 lease updates and atomic
+/// peer `(IPv4, MAC)` slots so L2 ARP replies that RSS routes exclusively to
+/// Queue 0 propagate lock-free to all secondary RSS `smoltcp` stacks.
 #[derive(Debug)]
 pub struct SharedIpConfig {
     version: AtomicU64,
@@ -72,6 +103,10 @@ pub struct SharedIpConfig {
     prefix_len: AtomicU8,
     has_gateway: AtomicBool,
     gateway_be: AtomicU32,
+    arp_version: AtomicU64,
+    arp_next: AtomicU8,
+    arp_ip: [AtomicU32; SHARED_ARP_SLOTS],
+    arp_mac: [AtomicU64; SHARED_ARP_SLOTS],
 }
 
 impl Default for SharedIpConfig {
@@ -90,7 +125,93 @@ impl SharedIpConfig {
             prefix_len: AtomicU8::new(0),
             has_gateway: AtomicBool::new(false),
             gateway_be: AtomicU32::new(0),
+            arp_version: AtomicU64::new(0),
+            arp_next: AtomicU8::new(0),
+            arp_ip: [
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+            ],
+            arp_mac: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
         }
+    }
+
+    /// Publishes an `(ip, mac)` L2 neighbor mapping learned from an incoming
+    /// ARP or subnet-local IPv4 frame, returning `true` if the shared table
+    /// changed. Zero atomic writes occur when the exact mapping is already cached.
+    pub fn publish_arp(&self, ip: Ipv4Address, mac: [u8; 6]) -> bool {
+        let ip_be = u32::from_be_bytes(ip.octets());
+        if ip_be == 0 || (mac[0] & 1) != 0 || mac == [0; 6] {
+            return false;
+        }
+        let packed = pack_mac_valid(mac);
+        let mut empty_idx: Option<usize> = None;
+        for i in 0..SHARED_ARP_SLOTS {
+            let cur_mac = self.arp_mac[i].load(Ordering::Acquire);
+            if cur_mac == 0 {
+                if empty_idx.is_none() {
+                    empty_idx = Some(i);
+                }
+                continue;
+            }
+            if self.arp_ip[i].load(Ordering::Relaxed) == ip_be {
+                if cur_mac == packed {
+                    return false;
+                }
+                self.arp_mac[i].store(packed, Ordering::Release);
+                self.arp_version.fetch_add(1, Ordering::Release);
+                return true;
+            }
+        }
+        let slot = empty_idx.unwrap_or_else(|| {
+            usize::from(self.arp_next.fetch_add(1, Ordering::Relaxed)) % SHARED_ARP_SLOTS
+        });
+        // Clear validity bit while updating IP, then publish valid MAC + version.
+        self.arp_mac[slot].store(0, Ordering::Release);
+        self.arp_ip[slot].store(ip_be, Ordering::Relaxed);
+        self.arp_mac[slot].store(packed, Ordering::Release);
+        self.arp_version.fetch_add(1, Ordering::Release);
+        true
+    }
+
+    /// Monotonic version counter incremented whenever any shared ARP entry changes.
+    #[inline]
+    pub fn arp_version(&self) -> u64 {
+        self.arp_version.load(Ordering::Acquire)
+    }
+
+    /// Returns `(arp_version, entries, count)` of all currently valid cached
+    /// `(Ipv4Address, [u8; 6])` peer mappings without locking.
+    pub fn arp_snapshot(&self) -> (u64, [(Ipv4Address, [u8; 6]); SHARED_ARP_SLOTS], usize) {
+        let ver = self.arp_version.load(Ordering::Acquire);
+        let mut out = [(Ipv4Address::UNSPECIFIED, [0u8; 6]); SHARED_ARP_SLOTS];
+        let mut count = 0usize;
+        for i in 0..SHARED_ARP_SLOTS {
+            let m1 = self.arp_mac[i].load(Ordering::Acquire);
+            if let Some(mac) = unpack_mac_valid(m1) {
+                let ip_be = self.arp_ip[i].load(Ordering::Relaxed);
+                let m2 = self.arp_mac[i].load(Ordering::Acquire);
+                if m1 == m2 && ip_be != 0 {
+                    out[count] = (Ipv4Address::from_octets(ip_be.to_be_bytes()), mac);
+                    count += 1;
+                }
+            }
+        }
+        (ver, out, count)
     }
 
     /// Publishes an active IPv4 CIDR and optional default gateway from Core 0.
@@ -446,6 +567,181 @@ impl Drop for DisarmOnDrop<'_> {
     }
 }
 
+/// Zero-copy [`smoltcp::phy::Device`] wrapper that snoops incoming Ethernet
+/// ARP (`0x0806`) and subnet-local IPv4 (`0x0800`) frames into [`SharedIpConfig`]
+/// so secondary RSS queues learn peer MAC addresses immediately even when L2
+/// ARP frames land only on Queue 0.
+struct ArpSnoopDevice<'a> {
+    nic: &'a mut MetalNetSmoltcp,
+    shared: &'a SharedIpConfig,
+    subnet: Option<Ipv4Cidr>,
+}
+
+struct ArpSnoopRxToken<'a> {
+    inner: crate::net_smoltcp::MetalRxToken<'a>,
+    shared: &'a SharedIpConfig,
+    subnet: Option<Ipv4Cidr>,
+}
+
+#[inline]
+const fn is_unicast_ipv4(ip: Ipv4Address) -> bool {
+    !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast()
+}
+
+#[inline]
+fn snoop_ethernet_arp(frame: &[u8], shared: &SharedIpConfig, subnet: Option<Ipv4Cidr>) {
+    if frame.len() < 34 {
+        return;
+    }
+    let etype = u16::from_be_bytes([frame[12], frame[13]]);
+    if etype == 0x0806 && frame.len() >= 42 {
+        // Ethernet/IPv4 ARP (`htype=1, ptype=0x0800, hlen=6, plen=4`).
+        if frame[14..20] == [0x00, 0x01, 0x08, 0x00, 0x06, 0x04] {
+            let sha = [
+                frame[22], frame[23], frame[24], frame[25], frame[26], frame[27],
+            ];
+            let spa = Ipv4Address::from_octets([frame[28], frame[29], frame[30], frame[31]]);
+            if is_unicast_ipv4(spa) {
+                shared.publish_arp(spa, sha);
+            }
+        }
+    } else if etype == 0x0800
+        && let Some(cidr) = subnet
+    {
+        let src_ip = Ipv4Address::from_octets([frame[26], frame[27], frame[28], frame[29]]);
+        if is_unicast_ipv4(src_ip) && cidr.contains_addr(&src_ip) {
+            let src_mac = [frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]];
+            shared.publish_arp(src_ip, src_mac);
+        }
+    }
+}
+
+impl phy::RxToken for ArpSnoopRxToken<'_> {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        let shared = self.shared;
+        let subnet = self.subnet;
+        self.inner.consume(|frame| {
+            snoop_ethernet_arp(frame, shared, subnet);
+            f(frame)
+        })
+    }
+}
+
+impl Device for ArpSnoopDevice<'_> {
+    type RxToken<'a>
+        = ArpSnoopRxToken<'a>
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = crate::net_smoltcp::MetalTxToken<'a>
+    where
+        Self: 'a;
+
+    fn receive(
+        &mut self,
+        timestamp: SmolInstant,
+    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let (rx, tx) = self.nic.receive(timestamp)?;
+        Some((
+            ArpSnoopRxToken {
+                inner: rx,
+                shared: self.shared,
+                subnet: self.subnet,
+            },
+            tx,
+        ))
+    }
+
+    fn transmit(&mut self, timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
+        self.nic.transmit(timestamp)
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        self.nic.capabilities()
+    }
+}
+
+/// One-shot zero-alloc [`smoltcp::phy::Device`] delivering a single synthetic
+/// 42-byte Ethernet ARP Reply frame so `smoltcp` populates its private
+/// neighbor cache on secondary RSS stacks without touching the physical NIC.
+struct SyntheticArpDevice {
+    frame: Option<[u8; 42]>,
+}
+
+struct SyntheticArpRx([u8; 42]);
+struct SyntheticArpTx;
+
+impl phy::RxToken for SyntheticArpRx {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        f(&self.0)
+    }
+}
+
+impl phy::TxToken for SyntheticArpTx {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let mut discard = [0u8; 64];
+        f(&mut discard[..len.min(64)])
+    }
+}
+
+impl Device for SyntheticArpDevice {
+    type RxToken<'a>
+        = SyntheticArpRx
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = SyntheticArpTx
+    where
+        Self: 'a;
+
+    fn receive(&mut self, _ts: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        self.frame
+            .take()
+            .map(|buf| (SyntheticArpRx(buf), SyntheticArpTx))
+    }
+
+    fn transmit(&mut self, _ts: SmolInstant) -> Option<Self::TxToken<'_>> {
+        None
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ethernet;
+        caps.max_transmission_unit = 1514;
+        caps
+    }
+}
+
+fn build_synthetic_arp_reply(
+    our_mac: [u8; 6],
+    our_ip: Ipv4Address,
+    peer_mac: [u8; 6],
+    peer_ip: Ipv4Address,
+) -> [u8; 42] {
+    let mut f = [0u8; 42];
+    f[0..6].copy_from_slice(&our_mac);
+    f[6..12].copy_from_slice(&peer_mac);
+    f[12] = 0x08;
+    f[13] = 0x06; // ARP
+    f[14..20].copy_from_slice(&[0x00, 0x01, 0x08, 0x00, 0x06, 0x04]);
+    f[20] = 0x00;
+    f[21] = 0x02; // ARP Reply
+    f[22..28].copy_from_slice(&peer_mac);
+    f[28..32].copy_from_slice(&peer_ip.octets());
+    f[32..38].copy_from_slice(&our_mac);
+    f[38..42].copy_from_slice(&our_ip.octets());
+    f
+}
+
 /// Bare-metal async IPv4/DHCPv4 + MSI-X network stack over [`MetalNetSmoltcp`]
 /// with SPDK-style batched RX/TX doorbell coalescing.
 pub struct MetalNetStack<'a> {
@@ -455,6 +751,7 @@ pub struct MetalNetStack<'a> {
     dhcp_handle: Option<SocketHandle>,
     shared_ip: Option<Arc<SharedIpConfig>>,
     observed_ip_version: u64,
+    observed_arp_version: u64,
     irq_slot: u8,
     fallback_ipv4: Option<StaticFallbackIpv4>,
     poll_fallback_interval: Duration,
@@ -504,6 +801,7 @@ impl<'a> MetalNetStack<'a> {
             dhcp_handle,
             shared_ip,
             observed_ip_version: 0,
+            observed_arp_version: 0,
             irq_slot: config.irq_slot,
             fallback_ipv4: config.fallback_ipv4,
             poll_fallback_interval: config.poll_fallback_interval,
@@ -537,6 +835,7 @@ impl<'a> MetalNetStack<'a> {
             dhcp_handle: None,
             shared_ip: Some(shared_ip),
             observed_ip_version: 0,
+            observed_arp_version: 0,
             irq_slot,
             fallback_ipv4: None,
             poll_fallback_interval,
@@ -665,6 +964,34 @@ impl<'a> MetalNetStack<'a> {
             self.iface.routes_mut().remove_default_ipv4_route();
         }
         self.leased_ip = Some(cidr);
+        // Re-sync shared ARP entries once the IPv4 address is active on this interface.
+        self.observed_arp_version = 0;
+    }
+
+    fn sync_shared_arp(&mut self, ts: SmolInstant) {
+        let Some(ref shared) = self.shared_ip else {
+            return;
+        };
+        let Some(cidr) = self.leased_ip else {
+            return;
+        };
+        if shared.arp_version() == self.observed_arp_version {
+            return;
+        }
+        let (ver, entries, count) = shared.arp_snapshot();
+        self.observed_arp_version = ver;
+        let our_mac = self.nic.mac_address();
+        let our_ip = cidr.address();
+        for &(peer_ip, peer_mac) in &entries[..count] {
+            if !cidr.contains_addr(&peer_ip) {
+                continue;
+            }
+            let frame = build_synthetic_arp_reply(our_mac, our_ip, peer_mac, peer_ip);
+            let mut dev = SyntheticArpDevice { frame: Some(frame) };
+            let _ = self
+                .iface
+                .poll_ingress_single(ts, &mut dev, &mut self.sockets);
+        }
     }
 
     fn clear_ipv4(&mut self) {
@@ -764,16 +1091,28 @@ impl<'a> MetalNetStack<'a> {
         let uptime_ms = now_ns / 1_000_000;
         let ts = SmolInstant::from_micros((now_ns / 1_000) as i64);
 
+        self.sync_shared_arp(ts);
         let rx_before = self.nic.rx_packets();
         let tx_before = self.nic.tx_packets();
+        let subnet = self.leased_ip;
         self.nic.begin_batch();
-        let activity = self.iface.poll(ts, &mut self.nic, &mut self.sockets);
+        let activity = if let Some(ref shared) = self.shared_ip {
+            let mut snoop = ArpSnoopDevice {
+                nic: &mut self.nic,
+                shared,
+                subnet,
+            };
+            self.iface.poll(ts, &mut snoop, &mut self.sockets)
+        } else {
+            self.iface.poll(ts, &mut self.nic, &mut self.sockets)
+        };
         self.nic.commit_batch();
         if self.nic.rx_packets() != rx_before || self.nic.tx_packets() != tx_before {
             self.last_activity_ns = now_ns;
         }
 
         let ip_change = self.advance_ip_config(uptime_ms);
+        self.sync_shared_arp(ts);
 
         NetPollOutcome {
             uptime_ms,
@@ -794,18 +1133,38 @@ impl<'a> MetalNetStack<'a> {
         let uptime_ms = now_ns / 1_000_000;
         let ts = SmolInstant::from_micros((now_ns / 1_000) as i64);
 
+        self.sync_shared_arp(ts);
         let rx_before = self.nic.rx_packets();
         let tx_before = self.nic.tx_packets();
+        let subnet = self.leased_ip;
         let mut socket_changed = false;
         self.nic.begin_batch();
-        for _ in 0..MAX_INGRESS_BURST {
-            match self
-                .iface
-                .poll_ingress_single(ts, &mut self.nic, &mut self.sockets)
-            {
-                PollIngressSingleResult::None => break,
-                PollIngressSingleResult::PacketProcessed => {}
-                PollIngressSingleResult::SocketStateChanged => socket_changed = true,
+        if let Some(ref shared) = self.shared_ip {
+            let mut snoop = ArpSnoopDevice {
+                nic: &mut self.nic,
+                shared,
+                subnet,
+            };
+            for _ in 0..MAX_INGRESS_BURST {
+                match self
+                    .iface
+                    .poll_ingress_single(ts, &mut snoop, &mut self.sockets)
+                {
+                    PollIngressSingleResult::None => break,
+                    PollIngressSingleResult::PacketProcessed => {}
+                    PollIngressSingleResult::SocketStateChanged => socket_changed = true,
+                }
+            }
+        } else {
+            for _ in 0..MAX_INGRESS_BURST {
+                match self
+                    .iface
+                    .poll_ingress_single(ts, &mut self.nic, &mut self.sockets)
+                {
+                    PollIngressSingleResult::None => break,
+                    PollIngressSingleResult::PacketProcessed => {}
+                    PollIngressSingleResult::SocketStateChanged => socket_changed = true,
+                }
             }
         }
         self.nic.commit_batch();
@@ -814,6 +1173,7 @@ impl<'a> MetalNetStack<'a> {
         }
 
         let ip_change = self.advance_ip_config(uptime_ms);
+        self.sync_shared_arp(ts);
 
         NetPollOutcome {
             uptime_ms,

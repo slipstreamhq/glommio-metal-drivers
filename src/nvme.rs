@@ -61,8 +61,16 @@ const NVM_OP_FLUSH: u8 = 0x00;
 const NVM_OP_WRITE: u8 = 0x01;
 const NVM_OP_READ: u8 = 0x02;
 
-/// Queue depth for Admin and I/O rings (64 SQEs = 4096 bytes = 1 page).
+/// NVMe `Write` / `Read` `CDW12` bit 30: Force Unit Access (commit directly to
+/// non-volatile media without a separate trailing `FLUSH` command).
+pub const NVM_RW_FUA: u32 = 1 << 30;
+
+/// Admin queue depth (64 SQEs = 4096 bytes = 1 page).
 pub const NVME_QUEUE_DEPTH: u16 = 64;
+
+/// Target I/O queue depth (256 SQEs = 16 KiB = 4 contiguous pages, 256 CQEs =
+/// 4 KiB = 1 page), clamped at init time to the controller's `CAP.MQES`.
+pub const NVME_IO_QUEUE_DEPTH: u16 = 256;
 
 /// Maximum poll iterations before returning [`NvmeError::Timeout`].
 const MAX_POLL_ITERS: u32 = 100_000_000;
@@ -262,13 +270,17 @@ impl NvmeQueuePair {
         doorbell_stride: usize,
         pages: &mut P,
     ) -> Result<Self, NvmeError> {
-        debug_assert!((2..=NVME_QUEUE_DEPTH).contains(&depth));
-        let (sq_raw, sq_phys) = pages.alloc_pages(1).ok_or(NvmeError::OutOfMemory)?;
-        let (cq_raw, cq_phys) = pages.alloc_pages(1).ok_or(NvmeError::OutOfMemory)?;
-        // SAFETY: Freshly allocated exclusive 4 KiB DMA pages.
+        debug_assert!((2..=NVME_IO_QUEUE_DEPTH).contains(&depth));
+        let sq_bytes = usize::from(depth) * core::mem::size_of::<NvmeSqe>();
+        let cq_bytes = usize::from(depth) * core::mem::size_of::<NvmeCqe>();
+        let sq_pages = sq_bytes.div_ceil(PAGE_SIZE_4K as usize);
+        let cq_pages = cq_bytes.div_ceil(PAGE_SIZE_4K as usize);
+        let (sq_raw, sq_phys) = pages.alloc_pages(sq_pages).ok_or(NvmeError::OutOfMemory)?;
+        let (cq_raw, cq_phys) = pages.alloc_pages(cq_pages).ok_or(NvmeError::OutOfMemory)?;
+        // SAFETY: Freshly allocated exclusive contiguous 4 KiB DMA pages.
         unsafe {
-            ptr::write_bytes(sq_raw.as_ptr(), 0, PAGE_SIZE_4K as usize);
-            ptr::write_bytes(cq_raw.as_ptr(), 0, PAGE_SIZE_4K as usize);
+            ptr::write_bytes(sq_raw.as_ptr(), 0, sq_pages * PAGE_SIZE_4K as usize);
+            ptr::write_bytes(cq_raw.as_ptr(), 0, cq_pages * PAGE_SIZE_4K as usize);
         }
 
         let q = usize::from(qid);
@@ -467,7 +479,8 @@ impl NvmeQueuePair {
 }
 
 /// Lock-free per-core NVMe I/O queue pair supporting both synchronous helpers
-/// and pipelined async batches up to queue depth `depth - 1` (63 in-flight I/Os).
+/// and deep pipelined async batches up to queue depth `depth - 1` (up to 255
+/// in-flight I/Os per core, clamped by controller `CAP.MQES`).
 ///
 /// Each worker core in a thread-per-core Glommio unikernel can own an
 /// independent [`NvmeIoQueue`] obtained from [`NvmeController::take_io_queues`]
@@ -479,6 +492,7 @@ pub struct NvmeIoQueue {
     bounce_virt: NonNull<u8>,
     bounce_phys: PhysAddr,
     msix_enabled: bool,
+    volatile_write_cache: bool,
 }
 
 // SAFETY: `NvmeIoQueue` exclusively owns its SQ, CQ, and bounce DMA page.
@@ -519,6 +533,13 @@ impl NvmeIoQueue {
     #[inline]
     pub const fn msix_enabled(&self) -> bool {
         self.msix_enabled
+    }
+
+    /// Returns `true` if `Identify Controller` reported a volatile write cache
+    /// (`VWC` byte 525 bit 0 == 1), requiring `FLUSH` or `FUA` for durability.
+    #[inline]
+    pub const fn has_volatile_write_cache(&self) -> bool {
+        self.volatile_write_cache
     }
 
     /// Returns `true` if at least one completion is ready to reap via [`Self::poll_completions`].
@@ -573,6 +594,22 @@ impl NvmeIoQueue {
         lba_count: u16,
     ) -> Result<u16, NvmeError> {
         let sqe = self.build_rw_sqe(NVM_OP_WRITE, start_lba, phys_addr, lba_count)?;
+        self.qp.enqueue_sqe(sqe)
+    }
+
+    /// Enqueues a zero-copy 4 KiB DMA write with NVMe Force Unit Access
+    /// (`CDW12 |= NVM_RW_FUA`) without ringing the SQ doorbell yet.
+    ///
+    /// Commits directly to non-volatile media without a separate trailing
+    /// `NVM_OP_FLUSH` command, enabling rolling continuous durable pipelines.
+    pub fn enqueue_write_page_dma_fua(
+        &mut self,
+        start_lba: u64,
+        phys_addr: PhysAddr,
+        lba_count: u16,
+    ) -> Result<u16, NvmeError> {
+        let mut sqe = self.build_rw_sqe(NVM_OP_WRITE, start_lba, phys_addr, lba_count)?;
+        sqe.cdw12 |= NVM_RW_FUA;
         self.qp.enqueue_sqe(sqe)
     }
 
@@ -636,6 +673,23 @@ impl NvmeIoQueue {
         self.qp.poll_completions(out)
     }
 
+    /// Polls until at least one in-flight completion is reaped into `out`,
+    /// returning the count reaped (without waiting for the entire queue to
+    /// drain to empty so rolling pipelines keep the controller saturated).
+    pub fn wait_completions(&mut self, out: &mut [NvmeCompletion]) -> Result<usize, NvmeError> {
+        if out.is_empty() || self.in_flight() == 0 {
+            return Ok(0);
+        }
+        self.submit_queued();
+        for _ in 0..MAX_POLL_ITERS {
+            let n = self.poll_completions(out);
+            if n > 0 {
+                return Ok(n);
+            }
+        }
+        Err(NvmeError::Timeout)
+    }
+
     /// Flushes any queued SQEs and polls until all currently in-flight commands
     /// complete, returning the number of completions reaped (or the first NVMe
     /// command error after draining all remaining in-flight entries).
@@ -695,6 +749,7 @@ impl NvmeIoQueue {
             bounce_virt,
             bounce_phys: PhysAddr::new(0x20_0000),
             msix_enabled: false,
+            volatile_write_cache: true,
         }
     }
 
@@ -790,6 +845,21 @@ impl NvmeIoQueue {
         Ok(())
     }
 
+    /// Zero-copy single-page durable NVMe Write with Force Unit Access
+    /// (`CDW12 |= NVM_RW_FUA`), committing directly to non-volatile media in
+    /// one command without a trailing `FLUSH`.
+    pub fn write_page_dma_fua(
+        &mut self,
+        start_lba: u64,
+        phys_addr: PhysAddr,
+        lba_count: u16,
+    ) -> Result<(), NvmeError> {
+        let mut sqe = self.build_rw_sqe(NVM_OP_WRITE, start_lba, phys_addr, lba_count)?;
+        sqe.cdw12 |= NVM_RW_FUA;
+        self.qp.submit_and_wait(sqe)?;
+        Ok(())
+    }
+
     /// Issues an NVMe Flush command on this queue's active namespace.
     pub fn flush(&mut self) -> Result<(), NvmeError> {
         let mut sqe = NvmeSqe::new(NVM_OP_FLUSH, 0);
@@ -806,6 +876,7 @@ pub struct NvmeController {
     bar_virt: usize,
     version: u32,
     doorbell_stride: usize,
+    volatile_write_cache: bool,
     admin: NvmeQueuePair,
     namespace: NvmeNamespaceInfo,
     model: [u8; 40],
@@ -884,7 +955,8 @@ impl NvmeController {
             return Err(NvmeError::UnsupportedPageSize);
         }
         let doorbell_stride = 4usize << dstrd;
-        let queue_depth = NVME_QUEUE_DEPTH.min(mqes).max(2);
+        let admin_depth = NVME_QUEUE_DEPTH.min(mqes).max(2);
+        let io_depth = NVME_IO_QUEUE_DEPTH.min(mqes).max(2);
 
         // 1. Disable controller if currently enabled.
         let cc = Self::read_u32_at(bar_virt, REG_CC);
@@ -894,8 +966,8 @@ impl NvmeController {
         Self::wait_ready(bar_virt, false)?;
 
         // 2. Allocate and register Admin SQ/CQ.
-        let mut admin = NvmeQueuePair::alloc(0, queue_depth, bar_virt, doorbell_stride, pages)?;
-        let aqa = (u32::from(queue_depth - 1) << 16) | u32::from(queue_depth - 1);
+        let mut admin = NvmeQueuePair::alloc(0, admin_depth, bar_virt, doorbell_stride, pages)?;
+        let aqa = (u32::from(admin_depth - 1) << 16) | u32::from(admin_depth - 1);
         Self::write_u32_at(bar_virt, REG_AQA, aqa);
         Self::write_u64_at(bar_virt, REG_ASQ, admin.sq_phys.as_u64());
         Self::write_u64_at(bar_virt, REG_ACQ, admin.cq_phys.as_u64());
@@ -922,6 +994,7 @@ impl NvmeController {
         serial.copy_from_slice(&id_bytes[4..24]);
         model.copy_from_slice(&id_bytes[24..64]);
         let nn = u32::from_le_bytes([id_bytes[516], id_bytes[517], id_bytes[518], id_bytes[519]]);
+        let volatile_write_cache = (id_bytes[525] & 1) != 0;
 
         // 5. Find first active namespace (probe NSID 1..=nn.clamp(1, 16)).
         let max_ns = nn.clamp(1, 16);
@@ -976,15 +1049,15 @@ impl NvmeController {
             }
         }
 
-        // 7. Create I/O CQ + SQ pairs (QID 1..=actual_queues).
+        // 7. Create deep I/O CQ + SQ pairs (QID 1..=actual_queues, up to QD=256).
         let mut io_queues = Vec::with_capacity(usize::from(actual_queues));
         for qid in 1..=actual_queues {
-            let qp = NvmeQueuePair::alloc(qid, queue_depth, bar_virt, doorbell_stride, pages)?;
+            let qp = NvmeQueuePair::alloc(qid, io_depth, bar_virt, doorbell_stride, pages)?;
             let use_msix = qid <= msix_active_queues;
 
             let mut create_cq = NvmeSqe::new(ADMIN_OP_CREATE_IO_CQ, 0);
             create_cq.prp1 = qp.cq_phys.as_u64();
-            create_cq.cdw10 = (u32::from(queue_depth - 1) << 16) | u32::from(qid);
+            create_cq.cdw10 = (u32::from(io_depth - 1) << 16) | u32::from(qid);
             create_cq.cdw11 = if use_msix {
                 // IV = qid (bits 31:16), IEN = 1 (bit 1), PC = 1 (bit 0)
                 (u32::from(qid) << 16) | 0x3
@@ -995,7 +1068,7 @@ impl NvmeController {
 
             let mut create_sq = NvmeSqe::new(ADMIN_OP_CREATE_IO_SQ, 0);
             create_sq.prp1 = qp.sq_phys.as_u64();
-            create_sq.cdw10 = (u32::from(queue_depth - 1) << 16) | u32::from(qid);
+            create_sq.cdw10 = (u32::from(io_depth - 1) << 16) | u32::from(qid);
             create_sq.cdw11 = (u32::from(qid) << 16) | 0x1; // CQID=qid, PC=1
             admin.submit_and_wait(create_sq)?;
 
@@ -1009,6 +1082,7 @@ impl NvmeController {
                 bounce_virt,
                 bounce_phys,
                 msix_enabled: use_msix,
+                volatile_write_cache,
             });
         }
 
@@ -1016,6 +1090,7 @@ impl NvmeController {
             bar_virt,
             version,
             doorbell_stride,
+            volatile_write_cache,
             admin,
             namespace,
             model,
@@ -1078,6 +1153,12 @@ impl NvmeController {
     #[inline]
     pub const fn doorbell_stride(&self) -> usize {
         self.doorbell_stride
+    }
+
+    /// Returns `true` if `Identify Controller` reported a volatile write cache (`VWC` bit 0).
+    #[inline]
+    pub const fn has_volatile_write_cache(&self) -> bool {
+        self.volatile_write_cache
     }
 
     /// Returns the active namespace metadata discovered during init.

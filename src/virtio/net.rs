@@ -49,8 +49,8 @@ pub const MAX_FRAME_LEN: usize = 1536;
 const SLOT_STRIDE: usize = 2048;
 /// Pre-posted RX DMA buffer slots per queue (matches `MAX_QUEUE_SIZE = 128`).
 const RX_SLOTS: usize = 128;
-/// Pre-allocated TX DMA buffer slots per queue.
-const TX_SLOTS: usize = 64;
+/// Pre-allocated TX DMA buffer slots per queue (matches `MAX_QUEUE_SIZE = 128`).
+const TX_SLOTS: usize = 128;
 
 /// Populates a 12-byte `VirtioNetHdr` for hardware/hypervisor TX TCP/UDP
 /// checksum offload (`VIRTIO_NET_F_CSUM`) in O(1) time by seeding the L4
@@ -319,6 +319,10 @@ impl VirtioNetTx {
     #[inline]
     pub fn has_free_slot(&mut self) -> bool {
         self.reclaim_tx();
+        if self.tx_free_slots.is_empty() && self.doorbell_dirty {
+            self.flush_doorbell();
+            self.reclaim_tx();
+        }
         !self.tx_free_slots.is_empty()
     }
 
@@ -360,6 +364,10 @@ impl VirtioNetTx {
         F: FnOnce(&mut [u8]) -> R,
     {
         self.reclaim_tx();
+        if self.tx_free_slots.is_empty() && self.doorbell_dirty {
+            self.flush_doorbell();
+            self.reclaim_tx();
+        }
         let valid_len = len > 0 && VIRTIO_NET_HDR_LEN + len <= SLOT_STRIDE;
         let maybe_slot = if valid_len {
             self.tx_free_slots.pop()
@@ -425,6 +433,10 @@ impl VirtioNetTx {
             return Err(VirtioError::InvalidRequest);
         }
         self.reclaim_tx();
+        if self.tx_free_slots.is_empty() && self.doorbell_dirty {
+            self.flush_doorbell();
+            self.reclaim_tx();
+        }
         let slot = self.tx_free_slots.pop().ok_or(VirtioError::QueueFull)?;
         let off = usize::from(slot) * SLOT_STRIDE;
 
@@ -677,8 +689,9 @@ impl VirtioNet {
                 ptr::write_bytes(tx_pool_virt.as_ptr(), 0, tx_pages * (PAGE_SIZE_4K as usize));
             }
 
-            let mut tx_free_slots = Vec::with_capacity(TX_SLOTS);
-            for s in (0..TX_SLOTS as u16).rev() {
+            let tx_slot_count = TX_SLOTS.min(usize::from(txq.size()));
+            let mut tx_free_slots = Vec::with_capacity(tx_slot_count);
+            for s in (0..tx_slot_count as u16).rev() {
                 tx_free_slots.push(s);
             }
 
