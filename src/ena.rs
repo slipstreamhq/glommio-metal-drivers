@@ -1689,8 +1689,9 @@ impl EnaDevice {
             return Err(EnaError::Timeout);
         }
 
-        // Release reset and wait until RESET_IN_PROGRESS clears and READY asserts.
+        // Release reset and re-program MMIO response DMA address in case firmware cleared it.
         self.write_reg(REG_DEV_CTL, 0);
+        self.write_mmio_resp_addr();
         for _ in 0..MAX_POLL_ITERS {
             let sts = self.read_reg(REG_DEV_STS)?;
             if (sts & DEV_STS_RESET_IN_PROGRESS) == 0 && (sts & DEV_STS_READY) != 0 {

@@ -2,6 +2,8 @@
 //! decoding, and VirtIO 1.x vendor-specific PCI capability discovery.
 
 use alloc::vec::Vec;
+#[cfg(target_arch = "x86_64")]
+use core::arch::asm;
 use core::ptr;
 #[cfg(target_arch = "x86_64")]
 use core::sync::atomic::{Ordering, fence};
@@ -297,6 +299,158 @@ impl PciConfigAccess for EcamRegion {
         if let Some(p) = self.ecam_ptr(addr, offset) {
             // SAFETY: `EcamRegion::new` guarantees valid uncacheable ECAM MMIO mapping.
             unsafe { ptr::write_volatile(p, val) };
+        }
+    }
+}
+
+/// Legacy x86_64 PCI Configuration Mechanism #1 (`0xCF8` / `0xCFC`) fallback
+/// used on platforms (such as some AWS EC2 Nitro x86_64 shapes) that do not
+/// advertise an ACPI `MCFG` ECAM table.
+#[cfg(target_arch = "x86_64")]
+#[derive(Debug, Clone, Copy)]
+pub struct PciIoPortAccess {
+    end_bus: u8,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl PciIoPortAccess {
+    /// PCI Configuration Address I/O port (`0xCF8`).
+    const CONFIG_ADDR_PORT: u16 = 0x0CF8;
+    /// PCI Configuration Data I/O port (`0xCFC`).
+    const CONFIG_DATA_PORT: u16 = 0x0CFC;
+
+    /// Creates a legacy PCI Type-1 I/O port accessor covering buses `0..=end_bus`.
+    ///
+    /// # Safety
+    ///
+    /// Must only be used at CPL 0 on x86_64 hardware exposing PCI Type-1 config
+    /// ports `0xCF8` / `0xCFC`.
+    #[inline]
+    pub const unsafe fn new(end_bus: u8) -> Self {
+        Self { end_bus }
+    }
+
+    /// Scans buses `0..=self.end_bus` and returns all present PCI endpoints.
+    pub fn enumerate_devices(&self) -> Vec<PciDeviceInfo> {
+        enumerate_region(self, 0, 0, self.end_bus)
+    }
+
+    #[inline]
+    fn encode_addr(&self, addr: PciAddress, offset: u16) -> Option<u32> {
+        if addr.segment != 0
+            || addr.bus > self.end_bus
+            || addr.device >= 32
+            || addr.function >= 8
+            || offset >= 256
+            || (offset & 3) != 0
+        {
+            return None;
+        }
+        Some(
+            0x8000_0000u32
+                | (u32::from(addr.bus) << 16)
+                | (u32::from(addr.device) << 11)
+                | (u32::from(addr.function) << 8)
+                | u32::from(offset & 0xFC),
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl PciConfigAccess for PciIoPortAccess {
+    #[inline]
+    fn read_u32(&self, addr: PciAddress, offset: u16) -> Option<u32> {
+        let cfg_addr = self.encode_addr(addr, offset)?;
+        let val: u32;
+        // SAFETY: CPL 0 PCI Type-1 config port access (`0xCF8` / `0xCFC`).
+        unsafe {
+            asm!(
+                "out dx, eax",
+                in("dx") Self::CONFIG_ADDR_PORT,
+                in("eax") cfg_addr,
+                options(nomem, nostack, preserves_flags),
+            );
+            asm!(
+                "in eax, dx",
+                in("dx") Self::CONFIG_DATA_PORT,
+                out("eax") val,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        Some(val)
+    }
+
+    #[inline]
+    fn write_u32(&self, addr: PciAddress, offset: u16, val: u32) {
+        if let Some(cfg_addr) = self.encode_addr(addr, offset) {
+            // SAFETY: CPL 0 PCI Type-1 config port access (`0xCF8` / `0xCFC`).
+            unsafe {
+                asm!(
+                    "out dx, eax",
+                    in("dx") Self::CONFIG_ADDR_PORT,
+                    in("eax") cfg_addr,
+                    options(nomem, nostack, preserves_flags),
+                );
+                asm!(
+                    "out dx, eax",
+                    in("dx") Self::CONFIG_DATA_PORT,
+                    in("eax") val,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+        }
+    }
+}
+
+/// Unified PCI configuration space accessor preferring ACPI `MCFG` PCIe ECAM
+/// and falling back to x86_64 Type-1 I/O ports (`0xCF8` / `0xCFC`) when `MCFG`
+/// is absent.
+#[derive(Debug, Clone, Copy)]
+pub enum PciBusAccess {
+    /// Memory-mapped PCIe ECAM window from ACPI `MCFG`.
+    Ecam(EcamRegion),
+    /// Legacy x86_64 PCI Configuration Mechanism #1 (`0xCF8` / `0xCFC`).
+    #[cfg(target_arch = "x86_64")]
+    IoPort(PciIoPortAccess),
+}
+
+impl PciBusAccess {
+    /// Human-readable transport label (`"PCIe ECAM"` or `"PCI Type-1 I/O"`).
+    #[inline]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Ecam(_) => "PCIe ECAM",
+            #[cfg(target_arch = "x86_64")]
+            Self::IoPort(_) => "PCI Type-1 I/O",
+        }
+    }
+
+    /// Scans all buses covered by this accessor and returns all present PCI endpoints.
+    pub fn enumerate_devices(&self) -> Vec<PciDeviceInfo> {
+        match self {
+            Self::Ecam(e) => e.enumerate_devices(),
+            #[cfg(target_arch = "x86_64")]
+            Self::IoPort(io) => io.enumerate_devices(),
+        }
+    }
+}
+
+impl PciConfigAccess for PciBusAccess {
+    #[inline]
+    fn read_u32(&self, addr: PciAddress, offset: u16) -> Option<u32> {
+        match self {
+            Self::Ecam(e) => e.read_u32(addr, offset),
+            #[cfg(target_arch = "x86_64")]
+            Self::IoPort(io) => io.read_u32(addr, offset),
+        }
+    }
+
+    #[inline]
+    fn write_u32(&self, addr: PciAddress, offset: u16, val: u32) {
+        match self {
+            Self::Ecam(e) => e.write_u32(addr, offset, val),
+            #[cfg(target_arch = "x86_64")]
+            Self::IoPort(io) => io.write_u32(addr, offset, val),
         }
     }
 }

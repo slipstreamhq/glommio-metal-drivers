@@ -32,6 +32,8 @@ pub mod watchdog;
 
 #[cfg(feature = "runtime")]
 pub use crate::crash::{install_nvme_crash_hook, update_crash_uptime_ms};
+#[cfg(target_arch = "x86_64")]
+pub use crate::pci::PciIoPortAccess;
 pub use crate::{
     crash::{
         CRASH_MAX_MSG_BYTES, CRASH_SECTOR_MAGIC, CRASH_SECTOR_VERSION, CrashDumpRecord,
@@ -50,9 +52,10 @@ pub use crate::{
         PCI_PROGIF_NVME, PCI_SUBCLASS_NVM,
     },
     pci::{
-        EcamRegion, MsixError, MsixRoute, PCI_CAP_ID_MSIX, PciAddress, PciBar, PciConfigAccess,
-        PciDeviceInfo, PciMsixCap, VIRTIO_PCI_VENDOR_ID, VirtioPciCap, VirtioPciCapType,
-        configure_msix, enumerate_region, find_msix_cap, find_virtio_caps, x86_lapic_msix_message,
+        EcamRegion, MsixError, MsixRoute, PCI_CAP_ID_MSIX, PciAddress, PciBar, PciBusAccess,
+        PciConfigAccess, PciDeviceInfo, PciMsixCap, VIRTIO_PCI_VENDOR_ID, VirtioPciCap,
+        VirtioPciCapType, configure_msix, enumerate_region, find_msix_cap, find_virtio_caps,
+        x86_lapic_msix_message,
     },
     probe::{
         DEFAULT_MAX_SCRATCH_BLOCK_BYTES, DEFAULT_NVME_DMA_PAGES, MetalBlockDevice, MetalBlockError,
