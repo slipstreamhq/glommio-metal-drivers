@@ -2,12 +2,12 @@
 //! decoding, and VirtIO 1.x vendor-specific PCI capability discovery.
 
 use alloc::vec::Vec;
-#[cfg(target_arch = "x86_64")]
-use core::arch::asm;
 use core::ptr;
 #[cfg(target_arch = "x86_64")]
 use core::sync::atomic::{Ordering, fence};
 
+#[cfg(target_arch = "x86_64")]
+use glommio_metal_hal::arch::x86_64::{inl, outl};
 use glommio_metal_hal::{
     acpi::PciEcamRegion,
     addr::{DirectMapOffset, PhysAddr},
@@ -361,22 +361,11 @@ impl PciConfigAccess for PciIoPortAccess {
     #[inline]
     fn read_u32(&self, addr: PciAddress, offset: u16) -> Option<u32> {
         let cfg_addr = self.encode_addr(addr, offset)?;
-        let val: u32;
         // SAFETY: CPL 0 PCI Type-1 config port access (`0xCF8` / `0xCFC`).
-        unsafe {
-            asm!(
-                "out dx, eax",
-                in("dx") Self::CONFIG_ADDR_PORT,
-                in("eax") cfg_addr,
-                options(nomem, nostack, preserves_flags),
-            );
-            asm!(
-                "in eax, dx",
-                in("dx") Self::CONFIG_DATA_PORT,
-                out("eax") val,
-                options(nomem, nostack, preserves_flags),
-            );
-        }
+        let val = unsafe {
+            outl(Self::CONFIG_ADDR_PORT, cfg_addr);
+            inl(Self::CONFIG_DATA_PORT)
+        };
         Some(val)
     }
 
@@ -385,18 +374,8 @@ impl PciConfigAccess for PciIoPortAccess {
         if let Some(cfg_addr) = self.encode_addr(addr, offset) {
             // SAFETY: CPL 0 PCI Type-1 config port access (`0xCF8` / `0xCFC`).
             unsafe {
-                asm!(
-                    "out dx, eax",
-                    in("dx") Self::CONFIG_ADDR_PORT,
-                    in("eax") cfg_addr,
-                    options(nomem, nostack, preserves_flags),
-                );
-                asm!(
-                    "out dx, eax",
-                    in("dx") Self::CONFIG_DATA_PORT,
-                    in("eax") val,
-                    options(nomem, nostack, preserves_flags),
-                );
+                outl(Self::CONFIG_ADDR_PORT, cfg_addr);
+                outl(Self::CONFIG_DATA_PORT, val);
             }
         }
     }

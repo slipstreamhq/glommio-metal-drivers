@@ -7,12 +7,12 @@ license      = "Apache-2.0 OR MIT"
 publish      = false
 
 [dependencies]
-actor-core = { version = "0.2.2", default-features = false }
+actor-core = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "62fde16", default-features = false }
 glommio-core = { git = "https://github.com/glommio/glommio.git", rev = "689063b8", default-features = false }
 glommio-metal-drivers = { path = ".." }
-glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "61eee39", default-features = false, features = ["alloc"] }
-glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "b1ea149" }
-glommio-metal-shardheap = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "61eee39" }
+glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "0cbbbfd", default-features = false, features = ["alloc"] }
+glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "2745c13", features = ["actor-core"] }
+glommio-metal-shardheap = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "0cbbbfd" }
 journal-core = { version = "0.1.1", default-features = false }
 smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp"] }
 
