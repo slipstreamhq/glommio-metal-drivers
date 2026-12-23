@@ -1000,12 +1000,64 @@ fn virtio_tx_csum_offload_and_spdk_doorbell_batching_work_accurately() {
     // Pseudo-header sum: 0x0A00 + 0x020F + 0x0A00 + 0x0202 + 0x0011 + 0x0008 = 0x182A
     assert_eq!(u16::from_be_bytes([udp_frame[40], udp_frame[41]]), 0x182A);
 
-    // 3. Non-IPv4 (ARP 0x0806) leaves VirtioNetHdr zeroed.
+    // 3. Non-IP (ARP 0x0806) leaves VirtioNetHdr zeroed.
     let mut arp = [0u8; 42];
     arp[12] = 0x08;
     arp[13] = 0x06;
     assert_eq!(
         prepare_virtio_tx_csum_hdr(&mut arp),
+        [0u8; VIRTIO_NET_HDR_LEN]
+    );
+
+    // 3b. IPv6 + TCP frame (fe80::1 -> fe80::2, 20B TCP) seeds RFC 8200 pseudo-header.
+    let mut v6_tcp = [0u8; 74];
+    v6_tcp[12] = 0x86;
+    v6_tcp[13] = 0xDD; // IPv6
+    v6_tcp[14] = 0x60; // version 6
+    v6_tcp[18..20].copy_from_slice(&20u16.to_be_bytes()); // payload_len = 20
+    v6_tcp[20] = 6; // Next Header = TCP
+    v6_tcp[22..38].copy_from_slice(&[
+        0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+    ]);
+    v6_tcp[38..54].copy_from_slice(&[
+        0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+    ]);
+    let v6_thdr = prepare_virtio_tx_csum_hdr(&mut v6_tcp);
+    assert_eq!(v6_thdr[0], 1); // VIRTIO_NET_HDR_F_NEEDS_CSUM
+    assert_eq!(u16::from_le_bytes([v6_thdr[6], v6_thdr[7]]), 54); // 14 + 40
+    assert_eq!(u16::from_le_bytes([v6_thdr[8], v6_thdr[9]]), 16); // TCP checksum offset
+    // Pseudo-header sum: 0xFE80 + 0x0001 + 0xFE80 + 0x0002 + 20 + 6 = 0x1FD1D -> fold = 0xFD1E
+    assert_eq!(u16::from_be_bytes([v6_tcp[70], v6_tcp[71]]), 0xFD1E);
+
+    // 3c. IPv6 + UDP frame (fe80::1 -> fe80::2, 8B UDP) seeds RFC 8200 pseudo-header.
+    let mut v6_udp = [0u8; 62];
+    v6_udp[12] = 0x86;
+    v6_udp[13] = 0xDD;
+    v6_udp[14] = 0x60;
+    v6_udp[18..20].copy_from_slice(&8u16.to_be_bytes());
+    v6_udp[20] = 17; // Next Header = UDP
+    v6_udp[22..38].copy_from_slice(&[
+        0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+    ]);
+    v6_udp[38..54].copy_from_slice(&[
+        0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+    ]);
+    let v6_uhdr = prepare_virtio_tx_csum_hdr(&mut v6_udp);
+    assert_eq!(v6_uhdr[0], 1);
+    assert_eq!(u16::from_le_bytes([v6_uhdr[6], v6_uhdr[7]]), 54);
+    assert_eq!(u16::from_le_bytes([v6_uhdr[8], v6_uhdr[9]]), 6); // UDP checksum offset
+    // Pseudo-header sum: 0xFE80 + 0x0001 + 0xFE80 + 0x0002 + 8 + 17 = 0x1FD1C -> fold = 0xFD1D
+    assert_eq!(u16::from_be_bytes([v6_udp[60], v6_udp[61]]), 0xFD1D);
+
+    // 3d. IPv6 + ICMPv6 (Next Header 58) leaves VirtioNetHdr zeroed (software checksummed).
+    let mut v6_icmp = [0u8; 62];
+    v6_icmp[12] = 0x86;
+    v6_icmp[13] = 0xDD;
+    v6_icmp[14] = 0x60;
+    v6_icmp[18..20].copy_from_slice(&8u16.to_be_bytes());
+    v6_icmp[20] = 58; // ICMPv6
+    assert_eq!(
+        prepare_virtio_tx_csum_hdr(&mut v6_icmp),
         [0u8; VIRTIO_NET_HDR_LEN]
     );
 

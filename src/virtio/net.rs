@@ -54,56 +54,104 @@ const TX_SLOTS: usize = 128;
 
 /// Populates a 12-byte `VirtioNetHdr` for hardware/hypervisor TX TCP/UDP
 /// checksum offload (`VIRTIO_NET_F_CSUM`) in O(1) time by seeding the L4
-/// checksum field with the uninverted IPv4 pseudo-header sum (VirtIO 1.2 §5.1.6.2).
+/// checksum field with the uninverted IPv4 or IPv6 pseudo-header sum
+/// (VirtIO 1.2 §5.1.6.2, RFC 8200 §8.1).
 ///
-/// Returns a zeroed header for non-IPv4, fragmented, or non-TCP/UDP frames.
+/// Returns a zeroed header for non-IP, fragmented, ICMP/ICMPv6, or non-TCP/UDP
+/// frames.
 pub(crate) fn prepare_virtio_tx_csum_hdr(frame: &mut [u8]) -> [u8; VIRTIO_NET_HDR_LEN] {
     let mut hdr = [0u8; VIRTIO_NET_HDR_LEN];
-    // Minimum Ethernet (14) + IPv4 (20) header.
-    if frame.len() < 34 || frame[12] != 0x08 || frame[13] != 0x00 {
+    if frame.len() < 14 {
         return hdr;
     }
-    let ver = frame[14] >> 4;
-    let ihl = usize::from(frame[14] & 0x0F) * 4;
-    if ver != 4 || ihl < 20 || 14 + ihl > frame.len() {
-        return hdr;
-    }
-    // Skip fragmented IPv4 packets (MF flag or non-zero fragment offset).
-    let flags_frag = u16::from_be_bytes([frame[20], frame[21]]);
-    if (flags_frag & 0x3FFF) != 0 {
-        return hdr;
-    }
-    let ip_total_len = usize::from(u16::from_be_bytes([frame[16], frame[17]]));
-    if ip_total_len < ihl || 14 + ip_total_len > frame.len() {
-        return hdr;
-    }
-    let csum_start = 14 + ihl;
-    let l4_len = ip_total_len - ihl;
-    let proto = frame[23];
-    let csum_offset: usize = match proto {
-        6 if l4_len >= 20 => 16, // TCP checksum offset
-        17 if l4_len >= 8 => 6,  // UDP checksum offset
-        _ => return hdr,
-    };
+    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    match ethertype {
+        0x0800 => {
+            // Minimum Ethernet (14) + IPv4 (20) header.
+            if frame.len() < 34 {
+                return hdr;
+            }
+            let ver = frame[14] >> 4;
+            let ihl = usize::from(frame[14] & 0x0F) * 4;
+            if ver != 4 || ihl < 20 || 14 + ihl > frame.len() {
+                return hdr;
+            }
+            // Skip fragmented IPv4 packets (MF flag or non-zero fragment offset).
+            let flags_frag = u16::from_be_bytes([frame[20], frame[21]]);
+            if (flags_frag & 0x3FFF) != 0 {
+                return hdr;
+            }
+            let ip_total_len = usize::from(u16::from_be_bytes([frame[16], frame[17]]));
+            if ip_total_len < ihl || 14 + ip_total_len > frame.len() {
+                return hdr;
+            }
+            let csum_start = 14 + ihl;
+            let l4_len = ip_total_len - ihl;
+            let proto = frame[23];
+            let csum_offset: usize = match proto {
+                6 if l4_len >= 20 => 16, // TCP checksum offset
+                17 if l4_len >= 8 => 6,  // UDP checksum offset
+                _ => return hdr,
+            };
 
-    // Uninverted 16-bit one's-complement sum of the 12-byte IPv4 pseudo-header.
-    let mut sum = u32::from(u16::from_be_bytes([frame[26], frame[27]]))
-        + u32::from(u16::from_be_bytes([frame[28], frame[29]]))
-        + u32::from(u16::from_be_bytes([frame[30], frame[31]]))
-        + u32::from(u16::from_be_bytes([frame[32], frame[33]]))
-        + u32::from(proto)
-        + (l4_len as u32);
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    let seed = (sum as u16).to_be_bytes();
-    frame[csum_start + csum_offset] = seed[0];
-    frame[csum_start + csum_offset + 1] = seed[1];
+            // Uninverted 16-bit one's-complement sum of the 12-byte IPv4 pseudo-header.
+            let mut sum = u32::from(u16::from_be_bytes([frame[26], frame[27]]))
+                + u32::from(u16::from_be_bytes([frame[28], frame[29]]))
+                + u32::from(u16::from_be_bytes([frame[30], frame[31]]))
+                + u32::from(u16::from_be_bytes([frame[32], frame[33]]))
+                + u32::from(proto)
+                + (l4_len as u32);
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            let seed = (sum as u16).to_be_bytes();
+            frame[csum_start + csum_offset] = seed[0];
+            frame[csum_start + csum_offset + 1] = seed[1];
 
-    hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
-    hdr[6..8].copy_from_slice(&(csum_start as u16).to_le_bytes());
-    hdr[8..10].copy_from_slice(&(csum_offset as u16).to_le_bytes());
-    hdr
+            hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+            hdr[6..8].copy_from_slice(&(csum_start as u16).to_le_bytes());
+            hdr[8..10].copy_from_slice(&(csum_offset as u16).to_le_bytes());
+            hdr
+        }
+        0x86DD => {
+            // Minimum Ethernet (14) + fixed IPv6 (40) header.
+            if frame.len() < 54 || (frame[14] >> 4) != 6 {
+                return hdr;
+            }
+            let payload_len = usize::from(u16::from_be_bytes([frame[18], frame[19]]));
+            let csum_start = 54usize;
+            if csum_start + payload_len > frame.len() {
+                return hdr;
+            }
+            let next_hdr = frame[20];
+            let csum_offset: usize = match next_hdr {
+                6 if payload_len >= 20 => 16, // TCP checksum offset
+                17 if payload_len >= 8 => 6,  // UDP checksum offset
+                _ => return hdr,
+            };
+
+            // Uninverted 16-bit one's-complement sum of the 40-byte IPv6 pseudo-header
+            // (src 16B + dst 16B + upper-layer length + next header).
+            let mut sum = (payload_len as u32) + u32::from(next_hdr);
+            let mut off = 22usize;
+            while off < 54 {
+                sum += u32::from(u16::from_be_bytes([frame[off], frame[off + 1]]));
+                off += 2;
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            let seed = (sum as u16).to_be_bytes();
+            frame[csum_start + csum_offset] = seed[0];
+            frame[csum_start + csum_offset + 1] = seed[1];
+
+            hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+            hdr[6..8].copy_from_slice(&(csum_start as u16).to_le_bytes());
+            hdr[8..10].copy_from_slice(&(csum_offset as u16).to_le_bytes());
+            hdr
+        }
+        _ => hdr,
+    }
 }
 
 /// Number of RX descriptor refills accumulated before ringing the RX MMIO
