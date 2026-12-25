@@ -41,21 +41,23 @@ pub use crate::{
         format_crash_record_json, read_crash_sector, write_crash_sector,
     },
     ena::{
-        AMAZON_PCI_VENDOR_ID, ENA_MAX_FRAME_LEN, ENA_PCI_DEVICE_ID_LLQ_PF,
-        ENA_PCI_DEVICE_ID_LLQ_VF, ENA_PCI_DEVICE_ID_PF, ENA_PCI_DEVICE_ID_VF, EnaDevice,
-        EnaDeviceAttributes, EnaError, EnaQueuePair, EnaRx, EnaRxBuffer, EnaTx, EnaTxPlacement,
+        AMAZON_PCI_VENDOR_ID, ENA_JUMBO_MTU, ENA_MAX_FRAME_LEN, ENA_PCI_DEVICE_ID_LLQ_PF,
+        ENA_PCI_DEVICE_ID_LLQ_VF, ENA_PCI_DEVICE_ID_PF, ENA_PCI_DEVICE_ID_VF, EnaAdminAenqEntry,
+        EnaAenqEvent, EnaDevice, EnaDeviceAttributes, EnaError, EnaOffloadCaps, EnaQueuePair,
+        EnaRx, EnaRxBuffer, EnaTx, EnaTxPlacement, decode_aenq_entry,
     },
     nic::MetalNic,
     nvme::{
-        NVM_RW_FUA, NVME_IO_QUEUE_DEPTH, NVME_QUEUE_DEPTH, NvmeCompletion, NvmeController, NvmeCqe,
-        NvmeError, NvmeIoQueue, NvmeNamespaceInfo, NvmeSqe, PCI_CLASS_MASS_STORAGE,
-        PCI_PROGIF_NVME, PCI_SUBCLASS_NVM,
+        NVM_RW_FUA, NVME_IO_QUEUE_DEPTH, NVME_MAX_DSM_RANGES, NVME_MAX_PRP_PAGES,
+        NVME_QUEUE_DEPTH, NvmeCompletion, NvmeController, NvmeCqe, NvmeDsmRange, NvmeError,
+        NvmeIoQueue, NvmeNamespaceInfo, NvmeSmartHealth, NvmeSqe, PCI_CLASS_MASS_STORAGE,
+        PCI_PROGIF_NVME, PCI_SUBCLASS_NVM, build_prp_entries,
     },
     pci::{
         EcamRegion, MsixError, MsixRoute, PCI_CAP_ID_MSIX, PciAddress, PciBar, PciBusAccess,
         PciConfigAccess, PciDeviceInfo, PciMsixCap, VIRTIO_PCI_VENDOR_ID, VirtioPciCap,
-        VirtioPciCapType, configure_msix, enumerate_region, find_msix_cap, find_virtio_caps,
-        x86_lapic_msix_message,
+        VirtioPciCapType, configure_msix, configure_msix_messages, enumerate_region, find_msix_cap,
+        find_virtio_caps, pci_requester_id, x86_lapic_msix_message,
     },
     probe::{
         DEFAULT_MAX_SCRATCH_BLOCK_BYTES, DEFAULT_NVME_DMA_PAGES, MetalBlockDevice, MetalBlockError,
@@ -75,8 +77,9 @@ pub use crate::{
         rng::VirtioRng,
     },
     watchdog::{
-        I6300ESB_MAX_HEARTBEAT_SECS, I6300ESB_MIN_HEARTBEAT_SECS, I6300ESB_PCI_DEVICE_ID,
-        I6300esbWatchdog, INTEL_PCI_VENDOR_ID, WatchdogError,
+        AcpiWdatWatchdog, ArmSbsaWatchdog, I6300ESB_MAX_HEARTBEAT_SECS,
+        I6300ESB_MIN_HEARTBEAT_SECS, I6300ESB_PCI_DEVICE_ID, I6300esbWatchdog,
+        INTEL_PCI_VENDOR_ID, MetalWatchdog, WatchdogError,
     },
 };
 

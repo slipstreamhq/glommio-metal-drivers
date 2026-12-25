@@ -1281,3 +1281,82 @@ fn unpartitioned_nvme_page0_guard_protects_gpt_and_mbr_boot_disks() {
     mbr[446 + 4] = 0xEE; // GPT protective partition type
     assert!(!is_unpartitioned_or_wal_page0(&mbr));
 }
+
+#[test]
+fn wave7d3_ena_aenq_offload_nvme_prp2_smart_pci_id_and_sbsa_watchdog() {
+    use crate::{
+        ArmSbsaWatchdog, EnaAdminAenqEntry, EnaAenqEvent, EnaOffloadCaps, NvmeError,
+        NvmeSmartHealth, PciAddress, build_prp_entries, decode_aenq_entry, pci_requester_id,
+    };
+
+    // 1. ENA AENQ LinkChange, KeepAlive, FatalError + OffloadCaps
+    let mut lc = EnaAdminAenqEntry::default();
+    lc.group = 0;
+    lc.data[0] = 1;
+    assert_eq!(decode_aenq_entry(&lc), EnaAenqEvent::LinkChange { link_up: true });
+
+    let mut ka = EnaAdminAenqEntry::default();
+    ka.group = 4;
+    ka.data[0] = 7;
+    ka.data[2] = 3;
+    assert_eq!(
+        decode_aenq_entry(&ka),
+        EnaAenqEvent::KeepAlive {
+            rx_drops: 7,
+            tx_drops: 3
+        }
+    );
+
+    let mut fe = EnaAdminAenqEntry::default();
+    fe.group = 1;
+    fe.syndrome = 0x42;
+    assert_eq!(
+        decode_aenq_entry(&fe),
+        EnaAenqEvent::FatalError { syndrome: 0x42 }
+    );
+
+    let caps = EnaOffloadCaps::decode(&[0x1F, 0, 0x07]);
+    assert!(caps.tx_ipv4_csum && caps.tx_l4_csum && caps.rx_ipv4_csum && caps.rx_l4_csum);
+
+    // 2. NVMe PRP1/PRP2 single, dual, and multi-page PRP-list construction
+    let p1 = PhysAddr::new(0x10_0000);
+    let p2 = PhysAddr::new(0x10_1000);
+    let p3 = PhysAddr::new(0x10_2000);
+    let p4 = PhysAddr::new(0x10_3000);
+    let list_phys = PhysAddr::new(0x20_0000);
+    let mut list_buf = [0u64; 16];
+
+    assert_eq!(build_prp_entries(&[p1], list_phys, &mut list_buf), Ok((0x10_0000, 0, 0)));
+    assert_eq!(
+        build_prp_entries(&[p1, p2], list_phys, &mut list_buf),
+        Ok((0x10_0000, 0x10_1000, 0))
+    );
+    assert_eq!(
+        build_prp_entries(&[p1, p2, p3, p4], list_phys, &mut list_buf),
+        Ok((0x10_0000, 0x20_0000, 3))
+    );
+    assert_eq!(&list_buf[..3], &[0x10_1000, 0x10_2000, 0x10_3000]);
+    // Unaligned page rejected cleanly
+    assert_eq!(
+        build_prp_entries(&[PhysAddr::new(0x10_0001)], list_phys, &mut list_buf),
+        Err(NvmeError::InvalidRequest)
+    );
+
+    // 3. NVMe SMART / Health log page decoding
+    let mut log = [0u8; 512];
+    log[0] = 0x02; // temperature critical warning
+    log[1..3].copy_from_slice(&315u16.to_le_bytes()); // 42 C
+    log[3] = 95;
+    log[4] = 10;
+    log[5] = 4;
+    log[160..176].copy_from_slice(&2u128.to_le_bytes());
+    let smart = NvmeSmartHealth::from_log_page(&log).unwrap();
+    assert_eq!(smart.critical_warning, 0x02);
+    assert_eq!(smart.temperature_celsius(), 42);
+    assert_eq!(smart.available_spare, 95);
+    assert_eq!(smart.media_errors, 2);
+
+    // 4. PCIe Requester ID & ARM SBSA Watchdog WOR calculation
+    assert_eq!(pci_requester_id(PciAddress::new(0, 0, 3, 1)), (3 << 3) | 1);
+    assert_eq!(ArmSbsaWatchdog::compute_wor_ticks(20, 62_500_000), 625_000_000);
+}

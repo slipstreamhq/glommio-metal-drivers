@@ -33,8 +33,11 @@ pub const ENA_PCI_DEVICE_ID_VF: u16 = 0xEC20;
 /// ENA LLQ-capable Virtual Function PCI device ID (AWS Nitro).
 pub const ENA_PCI_DEVICE_ID_LLQ_VF: u16 = 0xEC21;
 
-/// Maximum Ethernet frame length supported by our single-slot DMA buffers.
+/// Maximum Ethernet frame length supported by our standard single-slot DMA buffers.
 pub const ENA_MAX_FRAME_LEN: usize = 1536;
+
+/// AWS VPC jumbo frame L3 MTU (`9001` bytes, supported on Nitro ENA).
+pub const ENA_JUMBO_MTU: u32 = 9001;
 
 // BAR 0 register offsets (verified against Linux `ena_regs_defs.h`).
 const REG_VERSION: u16 = 0x00;
@@ -49,6 +52,7 @@ const REG_AQ_DB: u16 = 0x2C;
 const REG_AENQ_CAPS: u16 = 0x34;
 const REG_AENQ_BASE_LO: u16 = 0x38;
 const REG_AENQ_BASE_HI: u16 = 0x3C;
+const REG_AENQ_HEAD_DB: u16 = 0x44;
 const REG_DEV_CTL: u16 = 0x54;
 const REG_DEV_STS: u16 = 0x58;
 const REG_MMIO_REG_READ: u16 = 0x5C;
@@ -75,8 +79,19 @@ const FEAT_MAX_QUEUES_NUM: u8 = 2;
 const FEAT_LLQ: u8 = 4;
 const FEAT_RSS_HASH_FUNCTION: u8 = 10;
 const FEAT_RSS_IND_TABLE: u8 = 12;
+const FEAT_OFFLOAD_DESC: u8 = 13;
 const FEAT_MTU: u8 = 14;
 const FEAT_RSS_HASH_INPUT: u8 = 18;
+const FEAT_AENQ_CONFIG: u8 = 26;
+
+// ENA AENQ notification groups (`enum ena_admin_aenq_group`).
+const ENA_AENQ_LINK_CHANGE: u16 = 0;
+const ENA_AENQ_FATAL_ERROR: u16 = 1;
+const ENA_AENQ_WARNING: u16 = 2;
+const ENA_AENQ_NOTIFICATION: u16 = 3;
+const ENA_AENQ_KEEP_ALIVE: u16 = 4;
+const ENA_AENQ_REFRESH_CAPABILITIES: u16 = 5;
+const ENA_AENQ_CONF_NOTIFICATIONS: u16 = 6;
 
 // RSS hash functions (`BIT(enum ena_admin_hash_functions)`).
 const RSS_HASH_FUNC_TOEPLITZ: u32 = 1 << 1;
@@ -1093,9 +1108,126 @@ impl EnaQueuePair {
     }
 }
 
+/// 64-byte ENA Async Event Notification Queue descriptor (`ena_admin_aenq_entry`).
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C, align(64))]
+pub struct EnaAdminAenqEntry {
+    /// Event group (`ena_admin_aenq_group`).
+    pub group: u16,
+    /// Group-specific syndrome code.
+    pub syndrome: u16,
+    /// Bit 0 = phase flag.
+    pub flags: u8,
+    /// Reserved bytes.
+    pub reserved: [u8; 3],
+    /// Low 32 bits of device timestamp.
+    pub timestamp_low: u32,
+    /// High 32 bits of device timestamp.
+    pub timestamp_high: u32,
+    /// 48 bytes of group-specific event payload (`12 * u32`).
+    pub data: [u32; 12],
+}
+
+const _: () = assert!(core::mem::size_of::<EnaAdminAenqEntry>() == 64);
+
+/// Decoded ENA hardware checksum offload capabilities (`FEAT_OFFLOAD_DESC`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EnaOffloadCaps {
+    /// Hardware supports IPv4 header checksum TX offload.
+    pub tx_ipv4_csum: bool,
+    /// Hardware supports TCP/UDP L4 checksum TX offload (IPv4/IPv6).
+    pub tx_l4_csum: bool,
+    /// Hardware supports IPv4 header checksum RX verification.
+    pub rx_ipv4_csum: bool,
+    /// Hardware supports TCP/UDP L4 checksum RX verification.
+    pub rx_l4_csum: bool,
+    /// Raw TX offload bitmask advertised by `FEAT_OFFLOAD_DESC`.
+    pub raw_tx: u32,
+    /// Raw RX offload bitmask advertised by `FEAT_OFFLOAD_DESC`.
+    pub raw_rx: u32,
+}
+
+impl EnaOffloadCaps {
+    /// Decodes `ena_admin_feature_offload_desc` from `ACQ` completion `data[0..3]`.
+    #[must_use]
+    pub const fn decode(data: &[u32]) -> Self {
+        if data.len() < 3 {
+            return Self {
+                tx_ipv4_csum: false,
+                tx_l4_csum: false,
+                rx_ipv4_csum: false,
+                rx_l4_csum: false,
+                raw_tx: 0,
+                raw_rx: 0,
+            };
+        }
+        let raw_tx = data[0];
+        let raw_rx = data[2];
+        Self {
+            tx_ipv4_csum: (raw_tx & (1 << 0)) != 0,
+            tx_l4_csum: (raw_tx & ((1 << 1) | (1 << 2) | (1 << 3) | (1 << 4))) != 0,
+            rx_ipv4_csum: (raw_rx & (1 << 0)) != 0,
+            rx_l4_csum: (raw_rx & ((1 << 1) | (1 << 2) | (1 << 3) | (1 << 4))) != 0,
+            raw_tx,
+            raw_rx,
+        }
+    }
+}
+
+/// Decoded asynchronous notification event drained from the ENA AENQ ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnaAenqEvent {
+    /// Physical/virtual link state transition (`link_up = true` when carrier present).
+    LinkChange {
+        /// `true` if link is up.
+        link_up: bool,
+    },
+    /// Periodic Nitro firmware watchdog heartbeat (`rx_drops`, `tx_drops`).
+    KeepAlive {
+        /// Cumulative firmware-reported RX drops.
+        rx_drops: u64,
+        /// Cumulative firmware-reported TX drops.
+        tx_drops: u64,
+    },
+    /// Fatal hardware/firmware error requiring controller reset (`reset_controller`).
+    FatalError {
+        /// ENA fatal error syndrome code.
+        syndrome: u16,
+    },
+    /// Non-fatal warning, refresh, or notification event.
+    Other {
+        /// Raw AENQ group ID.
+        group: u16,
+        /// Raw syndrome code.
+        syndrome: u16,
+    },
+}
+
+/// Decodes a raw 64-byte [`EnaAdminAenqEntry`] into an [`EnaAenqEvent`].
+#[must_use]
+pub const fn decode_aenq_entry(entry: &EnaAdminAenqEntry) -> EnaAenqEvent {
+    match entry.group {
+        ENA_AENQ_LINK_CHANGE => EnaAenqEvent::LinkChange {
+            link_up: (entry.data[0] & 1) != 0,
+        },
+        ENA_AENQ_FATAL_ERROR => EnaAenqEvent::FatalError {
+            syndrome: entry.syndrome,
+        },
+        ENA_AENQ_KEEP_ALIVE => EnaAenqEvent::KeepAlive {
+            rx_drops: (entry.data[0] as u64) | ((entry.data[1] as u64) << 32),
+            tx_drops: (entry.data[2] as u64) | ((entry.data[3] as u64) << 32),
+        },
+        group => EnaAenqEvent::Other {
+            group,
+            syndrome: entry.syndrome,
+        },
+    }
+}
+
 /// Pure-Rust AWS ENA network driver (`BAR 0` + optional `BAR 2` LLQ) with
-/// zero-copy DMA RX/TX pools, multi-queue RSS support, and optional PCIe MSI-X
-/// RX interrupts.
+/// zero-copy DMA RX/TX pools, multi-queue RSS support, AENQ keepalive/reset
+/// monitoring, hardware checksum offload discovery, jumbo MTU support, and
+/// optional PCIe MSI-X RX interrupts.
 #[derive(Debug)]
 pub struct EnaDevice {
     reg_bar_virt: usize,
@@ -1104,16 +1236,24 @@ pub struct EnaDevice {
     mmio_seq: u16,
     readless_mmio: bool,
     attrs: EnaDeviceAttributes,
+    offloads: EnaOffloadCaps,
+    configured_mtu: u32,
     msix_enabled: bool,
     rss_configured: bool,
 
-    // Admin queue state.
+    // Admin queue & AENQ state.
     aq_virt: NonNull<EnaAdminAqEntry>,
     acq_virt: NonNull<EnaAdminAcqEntry>,
+    aenq_virt: NonNull<EnaAdminAenqEntry>,
     aq_tail: u16,
     aq_phase: bool,
     acq_head: u16,
     acq_phase: bool,
+    aenq_head: u16,
+    aenq_phase: bool,
+    aenq_keepalive_count: u64,
+    link_up: bool,
+    needs_reset: bool,
     next_cmd_id: u16,
 
     // Disjoint TX (QID 0) and RX (QID 1) queue pairs.
@@ -1283,14 +1423,22 @@ impl EnaDevice {
                 mac_addr: [0; 6],
                 max_mtu: 1500,
             },
+            offloads: EnaOffloadCaps::default(),
+            configured_mtu: 1500,
             msix_enabled: false,
             rss_configured: false,
             aq_virt: aq_raw.cast::<EnaAdminAqEntry>(),
             acq_virt: acq_raw.cast::<EnaAdminAcqEntry>(),
+            aenq_virt: aenq_raw.cast::<EnaAdminAenqEntry>(),
             aq_tail: 0,
             aq_phase: true,
             acq_head: 0,
             acq_phase: true,
+            aenq_head: 0,
+            aenq_phase: true,
+            aenq_keepalive_count: 0,
+            link_up: true,
+            needs_reset: false,
             next_cmd_id: 0,
             tx: EnaTx {
                 tx_placement: EnaTxPlacement::HostMemory,
@@ -1363,10 +1511,24 @@ impl EnaDevice {
         let attr_resp = ena.get_feature(FEAT_DEVICE_ATTRIBUTES, 0)?;
         ena.attrs = decode_device_attributes(&attr_resp.data);
 
-        // Set standard 1500-byte MTU when supported.
+        // Query hardware TX/RX checksum offload capabilities when supported.
+        if (ena.attrs.supported_features & (1 << FEAT_OFFLOAD_DESC)) != 0
+            && let Ok(off_resp) = ena.get_feature(FEAT_OFFLOAD_DESC, 0)
+        {
+            ena.offloads = EnaOffloadCaps::decode(&off_resp.data);
+        }
+
+        // Enable AENQ LinkChange, FatalError, Warning, Notification, and KeepAlive groups.
+        if (ena.attrs.supported_features & (1 << FEAT_AENQ_CONFIG)) != 0 {
+            let _ = ena.configure_aenq_groups();
+        }
+
+        // Set standard 1500-byte MTU by default (call `enable_jumbo_mtu` for 9001B).
         if (ena.attrs.supported_features & (1 << FEAT_MTU)) != 0 {
             let mtu = ena.attrs.max_mtu.min(1500);
-            let _ = ena.set_mtu(mtu);
+            if ena.set_mtu(mtu).is_ok() {
+                ena.configured_mtu = mtu;
+            }
         }
 
         // 5. Negotiate LLQ if BAR 2 is present and device advertises LLQ feature.
@@ -1947,6 +2109,124 @@ impl EnaDevice {
         cmd.data[3] = u32::from(FEAT_MTU) << 8;
         cmd.data[4] = mtu;
         self.exec_admin_cmd(cmd)?;
+        self.configured_mtu = mtu;
+        Ok(())
+    }
+
+    fn configure_aenq_groups(&mut self) -> Result<(), EnaError> {
+        let desired = (1u32 << ENA_AENQ_LINK_CHANGE)
+            | (1u32 << ENA_AENQ_FATAL_ERROR)
+            | (1u32 << ENA_AENQ_WARNING)
+            | (1u32 << ENA_AENQ_NOTIFICATION)
+            | (1u32 << ENA_AENQ_KEEP_ALIVE)
+            | (1u32 << ENA_AENQ_REFRESH_CAPABILITIES)
+            | (1u32 << ENA_AENQ_CONF_NOTIFICATIONS);
+        let supported = self
+            .get_feature(FEAT_AENQ_CONFIG, 0)
+            .map(|r| r.data[0])
+            .unwrap_or(desired);
+        let enable = desired & supported;
+        let mut cmd = EnaAdminAqEntry::default();
+        cmd.common.opcode = AQ_OP_SET_FEATURE;
+        cmd.data[3] = u32::from(FEAT_AENQ_CONFIG) << 8;
+        cmd.data[4] = enable;
+        self.exec_admin_cmd(cmd)?;
+        Ok(())
+    }
+
+    /// Returns hardware TX/RX checksum offload capabilities discovered from `FEAT_OFFLOAD_DESC`.
+    #[inline]
+    #[must_use]
+    pub const fn offload_caps(&self) -> EnaOffloadCaps {
+        self.offloads
+    }
+
+    /// Returns the currently configured L3 MTU in bytes.
+    #[inline]
+    #[must_use]
+    pub const fn configured_mtu(&self) -> u32 {
+        self.configured_mtu
+    }
+
+    /// Configures a custom L3 MTU clamped to `[68, self.attrs.max_mtu]`.
+    pub fn configure_mtu(&mut self, mtu: u32) -> Result<u32, EnaError> {
+        let clamped = mtu.clamp(68, self.attrs.max_mtu.max(1500));
+        self.set_mtu(clamped)?;
+        Ok(clamped)
+    }
+
+    /// Negotiates AWS VPC 9001-byte jumbo frames (clamped to hardware `max_mtu`).
+    pub fn enable_jumbo_mtu(&mut self) -> Result<u32, EnaError> {
+        self.configure_mtu(ENA_JUMBO_MTU)
+    }
+
+    /// Returns `true` if the last AENQ link notification indicated carrier up.
+    #[inline]
+    #[must_use]
+    pub const fn link_up(&self) -> bool {
+        self.link_up
+    }
+
+    /// Returns `true` if the ENA controller reported a fatal error requiring [`Self::reset_controller`].
+    #[inline]
+    #[must_use]
+    pub const fn needs_reset(&self) -> bool {
+        self.needs_reset
+    }
+
+    /// Total firmware keepalive heartbeats observed on the AENQ ring.
+    #[inline]
+    #[must_use]
+    pub const fn aenq_keepalive_count(&self) -> u64 {
+        self.aenq_keepalive_count
+    }
+
+    /// Drains all pending asynchronous notifications from the ENA AENQ ring,
+    /// updating `link_up`, `aenq_keepalive_count`, and `needs_reset`, and rings
+    /// `REG_AENQ_HEAD_DB` so Nitro firmware can reuse descriptors.
+    pub fn poll_aenq(&mut self) -> Vec<EnaAenqEvent> {
+        let mask = AENQ_DEPTH - 1;
+        let mut events = Vec::new();
+        let mut processed = 0u16;
+        while processed < AENQ_DEPTH {
+            let slot = usize::from(self.aenq_head & mask);
+            // SAFETY: `slot < AENQ_DEPTH` within the exclusively owned 4 KiB AENQ page.
+            let entry_ptr = unsafe { self.aenq_virt.as_ptr().add(slot) };
+            // SAFETY: Volatile read of descriptor phase flag.
+            let flags = unsafe { ptr::read_volatile(ptr::addr_of!((*entry_ptr).flags)) };
+            if (flags & 1) != u8::from(self.aenq_phase) {
+                break;
+            }
+            fence(Ordering::Acquire);
+            // SAFETY: Firmware completed writing the 64-byte AENQ entry.
+            let entry = unsafe { ptr::read_volatile(entry_ptr) };
+            let ev = decode_aenq_entry(&entry);
+            match ev {
+                EnaAenqEvent::LinkChange { link_up } => self.link_up = link_up,
+                EnaAenqEvent::KeepAlive { .. } => {
+                    self.aenq_keepalive_count = self.aenq_keepalive_count.saturating_add(1);
+                }
+                EnaAenqEvent::FatalError { .. } => self.needs_reset = true,
+                EnaAenqEvent::Other { .. } => {}
+            }
+            events.push(ev);
+            self.aenq_head = self.aenq_head.wrapping_add(1);
+            if (self.aenq_head & mask) == 0 {
+                self.aenq_phase = !self.aenq_phase;
+            }
+            processed += 1;
+        }
+        if processed > 0 {
+            self.write_reg(REG_AENQ_HEAD_DB, u32::from(self.aenq_head));
+        }
+        events
+    }
+
+    /// Triggers a hardware controller reset (typically after [`Self::needs_reset`]
+    /// becomes `true` from an AENQ fatal error or missed keepalive watchdog).
+    pub fn reset_controller(&mut self) -> Result<(), EnaError> {
+        self.reset_device()?;
+        self.needs_reset = false;
         Ok(())
     }
 

@@ -49,17 +49,28 @@ const CSTS_CFS: u32 = 1 << 1;
 
 // Admin opcodes.
 const ADMIN_OP_CREATE_IO_SQ: u8 = 0x01;
+const ADMIN_OP_GET_LOG_PAGE: u8 = 0x02;
 const ADMIN_OP_CREATE_IO_CQ: u8 = 0x05;
 const ADMIN_OP_IDENTIFY: u8 = 0x06;
 const ADMIN_OP_SET_FEATURES: u8 = 0x09;
 
-// Admin Set Features IDs.
+// Admin Set Features IDs & Log Page IDs.
 const FEAT_NUMBER_OF_QUEUES: u32 = 0x07;
+const LOG_ID_SMART_HEALTH: u32 = 0x02;
 
 // NVM I/O opcodes.
 const NVM_OP_FLUSH: u8 = 0x00;
 const NVM_OP_WRITE: u8 = 0x01;
 const NVM_OP_READ: u8 = 0x02;
+const NVM_OP_DATASET_MANAGEMENT: u8 = 0x09;
+
+/// Maximum number of 4 KiB physical pages transferred in a single NVMe PRP1+PRP2
+/// multi-page I/O command (`512` pages = `2 MiB`: 1 page in `PRP1` + 511 entries
+/// in a single 4 KiB `PRP2` list page, plus `PRP1` + `PRP2` direct for 2 pages).
+pub const NVME_MAX_PRP_PAGES: usize = 512;
+
+/// Maximum Dataset Management (`TRIM`/Deallocate) LBA ranges per command (`256` x 16B = 4 KiB).
+pub const NVME_MAX_DSM_RANGES: usize = 256;
 
 /// NVMe `Write` / `Read` `CDW12` bit 30: Force Unit Access (commit directly to
 /// non-volatile media without a separate trailing `FLUSH` command).
@@ -478,19 +489,127 @@ impl NvmeQueuePair {
     }
 }
 
+/// 16-byte NVMe Dataset Management (`TRIM` / Deallocate) range descriptor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct NvmeDsmRange {
+    /// Context attributes (`0` for standard deallocate).
+    pub context_attr: u32,
+    /// Number of logical blocks in this range.
+    pub nlb: u32,
+    /// Starting Logical Block Address (`SLBA`).
+    pub slba: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<NvmeDsmRange>() == 16);
+
+/// Decoded NVMe SMART / Health Information Log Page (`LID = 0x02`, 512 bytes).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NvmeSmartHealth {
+    /// Critical warning bitmask (bit 0 = spare below threshold, bit 1 = temperature,
+    /// bit 2 = reliability degraded, bit 3 = read-only media, bit 4 = volatile backup failed).
+    pub critical_warning: u8,
+    /// Composite temperature in Kelvin (`temp_celsius = temperature_kelvin - 273`).
+    pub temperature_kelvin: u16,
+    /// Remaining spare capacity percentage (`0..=100`).
+    pub available_spare: u8,
+    /// Threshold below which critical warning bit 0 triggers (`0..=100`).
+    pub available_spare_threshold: u8,
+    /// Vendor estimate of NVM life used (`0..=255` percent).
+    pub percentage_used: u8,
+    /// Data units read (in 512 KiB units = 1000 x 512B).
+    pub data_units_read: u128,
+    /// Data units written (in 512 KiB units).
+    pub data_units_written: u128,
+    /// Media and data integrity errors.
+    pub media_errors: u128,
+    /// Number of error information log entries recorded.
+    pub num_err_log_entries: u128,
+}
+
+impl NvmeSmartHealth {
+    /// Parses a 512-byte NVMe SMART / Health Information log page (`LID = 0x02`).
+    #[must_use]
+    pub fn from_log_page(buf: &[u8]) -> Option<Self> {
+        if buf.len() < 192 {
+            return None;
+        }
+        let read_u128 = |off: usize| -> u128 {
+            let mut b = [0u8; 16];
+            b.copy_from_slice(&buf[off..off + 16]);
+            u128::from_le_bytes(b)
+        };
+        Some(Self {
+            critical_warning: buf[0],
+            temperature_kelvin: u16::from_le_bytes([buf[1], buf[2]]),
+            available_spare: buf[3],
+            available_spare_threshold: buf[4],
+            percentage_used: buf[5],
+            data_units_read: read_u128(32),
+            data_units_written: read_u128(48),
+            media_errors: read_u128(160),
+            num_err_log_entries: read_u128(176),
+        })
+    }
+
+    /// Returns composite temperature in degrees Celsius.
+    #[inline]
+    #[must_use]
+    pub const fn temperature_celsius(self) -> i32 {
+        (self.temperature_kelvin as i32) - 273
+    }
+}
+
+/// Builds NVMe `PRP1`, `PRP2`, and optional PRP-list entries for `pages` (`1..=512`
+/// 4 KiB-aligned physical addresses).
+///
+/// - 1 page: `(pages[0], 0, 0)`
+/// - 2 pages (8 KiB): `(pages[0], pages[1], 0)`
+/// - 3..=512 pages (`12 KiB..=2 MiB`): writes `pages[1..]` into `prp_list_out`
+///   and returns `(pages[0], prp_list_phys, pages.len() - 1)`.
+pub fn build_prp_entries(
+    pages: &[PhysAddr],
+    prp_list_phys: PhysAddr,
+    prp_list_out: &mut [u64],
+) -> Result<(u64, u64, usize), NvmeError> {
+    if pages.is_empty() || pages.len() > NVME_MAX_PRP_PAGES {
+        return Err(NvmeError::InvalidRequest);
+    }
+    for &p in pages {
+        if (p.as_u64() & (PAGE_SIZE_4K - 1)) != 0 {
+            return Err(NvmeError::InvalidRequest);
+        }
+    }
+    match pages.len() {
+        1 => Ok((pages[0].as_u64(), 0, 0)),
+        2 => Ok((pages[0].as_u64(), pages[1].as_u64(), 0)),
+        n => {
+            let list_count = n - 1;
+            if prp_list_out.len() < list_count
+                || (prp_list_phys.as_u64() & (PAGE_SIZE_4K - 1)) != 0
+            {
+                return Err(NvmeError::InvalidRequest);
+            }
+            for (dst, &src) in prp_list_out.iter_mut().zip(pages[1..].iter()) {
+                *dst = src.as_u64();
+            }
+            Ok((pages[0].as_u64(), prp_list_phys.as_u64(), list_count))
+        }
+    }
+}
+
 /// Lock-free per-core NVMe I/O queue pair supporting both synchronous helpers
 /// and deep pipelined async batches up to queue depth `depth - 1` (up to 255
-/// in-flight I/Os per core, clamped by controller `CAP.MQES`).
-///
-/// Each worker core in a thread-per-core Glommio unikernel can own an
-/// independent [`NvmeIoQueue`] obtained from [`NvmeController::take_io_queues`]
-/// without locks or cross-core synchronization.
+/// in-flight I/Os per core, clamped by controller `CAP.MQES`), plus multi-page
+/// PRP2 transfers (`>4 KiB` up to `2 MiB`) and Dataset Management (`TRIM`).
 #[derive(Debug)]
 pub struct NvmeIoQueue {
     qp: NvmeQueuePair,
     ns: NvmeNamespaceInfo,
     bounce_virt: NonNull<u8>,
     bounce_phys: PhysAddr,
+    prp_list_virt: NonNull<u64>,
+    prp_list_phys: PhysAddr,
     msix_enabled: bool,
     volatile_write_cache: bool,
 }
@@ -748,6 +867,8 @@ impl NvmeIoQueue {
             ns,
             bounce_virt,
             bounce_phys: PhysAddr::new(0x20_0000),
+            prp_list_virt: bounce_virt.cast::<u64>(),
+            prp_list_phys: PhysAddr::new(0x20_1000),
             msix_enabled: false,
             volatile_write_cache: true,
         }
@@ -867,6 +988,110 @@ impl NvmeIoQueue {
         self.qp.submit_and_wait(sqe)?;
         Ok(())
     }
+
+    /// Executes a synchronous multi-page (`4 KiB..=2 MiB`) NVMe DMA read using
+    /// `PRP1` + `PRP2` / PRP-list directly into `phys_pages`.
+    pub fn read_pages_prp(
+        &mut self,
+        start_lba: u64,
+        phys_pages: &[PhysAddr],
+    ) -> Result<(), NvmeError> {
+        self.exec_pages_prp(NVM_OP_READ, start_lba, phys_pages, false)
+    }
+
+    /// Executes a synchronous multi-page (`4 KiB..=2 MiB`) NVMe DMA write using
+    /// `PRP1` + `PRP2` / PRP-list directly from `phys_pages` (with optional `FUA`).
+    pub fn write_pages_prp(
+        &mut self,
+        start_lba: u64,
+        phys_pages: &[PhysAddr],
+        fua: bool,
+    ) -> Result<(), NvmeError> {
+        self.exec_pages_prp(NVM_OP_WRITE, start_lba, phys_pages, fua)
+    }
+
+    fn exec_pages_prp(
+        &mut self,
+        opcode: u8,
+        start_lba: u64,
+        phys_pages: &[PhysAddr],
+        fua: bool,
+    ) -> Result<(), NvmeError> {
+        let total_bytes = phys_pages.len().saturating_mul(PAGE_SIZE_4K as usize);
+        let lba_count = total_bytes / self.ns.lba_size;
+        if lba_count == 0
+            || !total_bytes.is_multiple_of(self.ns.lba_size)
+            || lba_count > 65_536
+            || start_lba.saturating_add(lba_count as u64) > self.ns.lba_count
+        {
+            return Err(NvmeError::InvalidRequest);
+        }
+        // SAFETY: Exclusively owned 4 KiB PRP-list DMA page (`512` `u64` entries).
+        let prp_slice = unsafe { core::slice::from_raw_parts_mut(self.prp_list_virt.as_ptr(), 512) };
+        let (prp1, prp2, _) = build_prp_entries(phys_pages, self.prp_list_phys, prp_slice)?;
+        fence(Ordering::Release);
+
+        let mut sqe = NvmeSqe::new(opcode, 0);
+        sqe.nsid = self.ns.nsid;
+        sqe.prp1 = prp1;
+        sqe.prp2 = prp2;
+        sqe.cdw10 = start_lba as u32;
+        sqe.cdw11 = (start_lba >> 32) as u32;
+        sqe.cdw12 = ((lba_count - 1) as u32) | if fua { NVM_RW_FUA } else { 0 };
+        self.qp.submit_and_wait(sqe)?;
+        Ok(())
+    }
+
+    /// Issues an NVMe Dataset Management (`TRIM` / Deallocate, opcode `0x09`)
+    /// command for `1..=256` LBA ranges.
+    pub fn trim_ranges(&mut self, ranges: &[NvmeDsmRange]) -> Result<(), NvmeError> {
+        if ranges.is_empty() || ranges.len() > NVME_MAX_DSM_RANGES {
+            return Err(NvmeError::InvalidRequest);
+        }
+        for r in ranges {
+            if r.nlb == 0
+                || r.slba
+                    .checked_add(u64::from(r.nlb))
+                    .is_none_or(|end| end > self.ns.lba_count)
+            {
+                return Err(NvmeError::InvalidRequest);
+            }
+        }
+        // SAFETY: `bounce_virt` is an exclusively owned 4 KiB DMA page (`256 * 16B == 4096B`).
+        let dst = self.bounce_virt.cast::<NvmeDsmRange>().as_ptr();
+        unsafe {
+            for (i, r) in ranges.iter().enumerate() {
+                ptr::write_volatile(dst.add(i), *r);
+            }
+        }
+        fence(Ordering::Release);
+
+        let mut sqe = NvmeSqe::new(NVM_OP_DATASET_MANAGEMENT, 0);
+        sqe.nsid = self.ns.nsid;
+        sqe.prp1 = self.bounce_phys.as_u64();
+        sqe.cdw10 = (ranges.len() - 1) as u32; // NR (0-based number of ranges)
+        sqe.cdw11 = 1 << 2; // AD = Attribute Deallocate (TRIM)
+        self.qp.submit_and_wait(sqe)?;
+        Ok(())
+    }
+
+    /// Polls for at least one completion within `max_spins`, returning
+    /// `Err(NvmeError::Timeout)` if a command appears hung so the caller can
+    /// invoke [`NvmeController::reset_and_reinit`].
+    pub fn poll_completion_bounded(&mut self, max_spins: u32) -> Result<NvmeCompletion, NvmeError> {
+        let mut out = [NvmeCompletion {
+            cid: 0,
+            dw0: 0,
+            status_code: 0,
+        }; 1];
+        for _ in 0..max_spins.max(1) {
+            if self.poll_completions(&mut out) > 0 {
+                return Ok(out[0]);
+            }
+            core::hint::spin_loop();
+        }
+        Err(NvmeError::Timeout)
+    }
 }
 
 /// Pure-Rust PCIe NVMe controller managing the Admin queue and one or more
@@ -878,6 +1103,9 @@ pub struct NvmeController {
     doorbell_stride: usize,
     volatile_write_cache: bool,
     admin: NvmeQueuePair,
+    admin_scratch_virt: NonNull<u8>,
+    admin_scratch_phys: PhysAddr,
+    reset_count: u64,
     namespace: NvmeNamespaceInfo,
     model: [u8; 40],
     serial: [u8; 20],
@@ -1073,14 +1301,20 @@ impl NvmeController {
             admin.submit_and_wait(create_sq)?;
 
             let (bounce_virt, bounce_phys) = pages.alloc_pages(1).ok_or(NvmeError::OutOfMemory)?;
-            // SAFETY: Exclusive 4 KiB DMA bounce page.
-            unsafe { ptr::write_bytes(bounce_virt.as_ptr(), 0, PAGE_SIZE_4K as usize) };
+            let (prp_raw, prp_list_phys) = pages.alloc_pages(1).ok_or(NvmeError::OutOfMemory)?;
+            // SAFETY: Exclusive 4 KiB DMA bounce and PRP-list pages.
+            unsafe {
+                ptr::write_bytes(bounce_virt.as_ptr(), 0, PAGE_SIZE_4K as usize);
+                ptr::write_bytes(prp_raw.as_ptr(), 0, PAGE_SIZE_4K as usize);
+            }
 
             io_queues.push(NvmeIoQueue {
                 qp,
                 ns: namespace,
                 bounce_virt,
                 bounce_phys,
+                prp_list_virt: prp_raw.cast::<u64>(),
+                prp_list_phys,
                 msix_enabled: use_msix,
                 volatile_write_cache,
             });
@@ -1092,6 +1326,9 @@ impl NvmeController {
             doorbell_stride,
             volatile_write_cache,
             admin,
+            admin_scratch_virt: id_virt,
+            admin_scratch_phys: id_phys,
+            reset_count: 0,
             namespace,
             model,
             serial,
@@ -1230,6 +1467,118 @@ impl NvmeController {
     #[inline]
     pub const fn admin_qid(&self) -> u16 {
         self.admin.qid
+    }
+
+    /// Number of controller resets performed via [`Self::reset_and_reinit`].
+    #[inline]
+    pub const fn reset_count(&self) -> u64 {
+        self.reset_count
+    }
+
+    /// Queries the NVMe SMART / Health Information Log (`GET LOG PAGE`, `LID = 0x02`).
+    pub fn get_smart_health(&mut self) -> Result<NvmeSmartHealth, NvmeError> {
+        // SAFETY: Exclusively owned 4 KiB admin scratch page.
+        unsafe { ptr::write_bytes(self.admin_scratch_virt.as_ptr(), 0, 512) };
+        fence(Ordering::Release);
+        let mut sqe = NvmeSqe::new(ADMIN_OP_GET_LOG_PAGE, 0);
+        sqe.nsid = 0xFFFF_FFFF; // Global controller SMART/Health log
+        sqe.prp1 = self.admin_scratch_phys.as_u64();
+        // NUMDL = 127 (128 dwords = 512 bytes) in bits 27:16, LID = 0x02 in bits 7:0.
+        sqe.cdw10 = (127u32 << 16) | LOG_ID_SMART_HEALTH;
+        self.admin.submit_and_wait(sqe)?;
+        fence(Ordering::Acquire);
+        // SAFETY: Controller wrote 512 bytes into `admin_scratch_virt`.
+        let buf = unsafe { core::slice::from_raw_parts(self.admin_scratch_virt.as_ptr(), 512) };
+        NvmeSmartHealth::from_log_page(buf).ok_or(NvmeError::InvalidRequest)
+    }
+
+    /// Performs a clean NVMe controller reset (`CC.EN = 0 -> CSTS.RDY = 0 ->
+    /// re-program AQA/ASQ/ACQ -> CC.EN = 1 -> CSTS.RDY = 1`) to recover from
+    /// hung I/O completions or `CSTS.CFS`.
+    pub fn reset_and_reinit(&mut self) -> Result<(), NvmeError> {
+        let cc = Self::read_u32_at(self.bar_virt, REG_CC);
+        if (cc & CC_EN) != 0 {
+            Self::write_u32_at(self.bar_virt, REG_CC, cc & !CC_EN);
+        }
+        Self::wait_ready(self.bar_virt, false)?;
+
+        // Zero admin SQ/CQ rings and reset phase/head/tail state.
+        // SAFETY: Exclusively owned admin queue rings.
+        unsafe {
+            ptr::write_bytes(
+                self.admin.sq_virt.as_ptr().cast::<u8>(),
+                0,
+                usize::from(self.admin.depth) * core::mem::size_of::<NvmeSqe>(),
+            );
+            ptr::write_bytes(
+                self.admin.cq_virt.as_ptr().cast::<u8>(),
+                0,
+                usize::from(self.admin.depth) * core::mem::size_of::<NvmeCqe>(),
+            );
+        }
+        fence(Ordering::Release);
+        self.admin.sq_tail = 0;
+        self.admin.cq_head = 0;
+        self.admin.cq_phase = true;
+        self.admin.in_flight = 0;
+
+        let aqa = (u32::from(self.admin.depth - 1) << 16) | u32::from(self.admin.depth - 1);
+        Self::write_u32_at(self.bar_virt, REG_AQA, aqa);
+        Self::write_u64_at(self.bar_virt, REG_ASQ, self.admin.sq_phys.as_u64());
+        Self::write_u64_at(self.bar_virt, REG_ACQ, self.admin.cq_phys.as_u64());
+        Self::write_u32_at(self.bar_virt, REG_CC, CC_IOCQES_16B | CC_IOSQES_64B | CC_EN);
+        Self::wait_ready(self.bar_virt, true)?;
+
+        // Re-request I/O queue count via Set Features (Number of Queues = 0x07)
+        // before recreating I/O queues (required by strict NVMe/Nitro controllers).
+        if !self.io_queues.is_empty() {
+            let req_q = (self.io_queues.len() as u16).max(1);
+            let mut set_q = NvmeSqe::new(ADMIN_OP_SET_FEATURES, 0);
+            set_q.cdw10 = FEAT_NUMBER_OF_QUEUES;
+            set_q.cdw11 = (u32::from(req_q - 1) << 16) | u32::from(req_q - 1);
+            self.admin.submit_and_wait(set_q)?;
+        }
+
+        // Recreate any attached I/O queues in place.
+        for ioq in &mut self.io_queues {
+            // SAFETY: Exclusively owned I/O queue rings.
+            unsafe {
+                ptr::write_bytes(
+                    ioq.qp.sq_virt.as_ptr().cast::<u8>(),
+                    0,
+                    usize::from(ioq.qp.depth) * core::mem::size_of::<NvmeSqe>(),
+                );
+                ptr::write_bytes(
+                    ioq.qp.cq_virt.as_ptr().cast::<u8>(),
+                    0,
+                    usize::from(ioq.qp.depth) * core::mem::size_of::<NvmeCqe>(),
+                );
+            }
+            fence(Ordering::Release);
+            ioq.qp.sq_tail = 0;
+            ioq.qp.cq_head = 0;
+            ioq.qp.cq_phase = true;
+            ioq.qp.in_flight = 0;
+
+            let mut create_cq = NvmeSqe::new(ADMIN_OP_CREATE_IO_CQ, 0);
+            create_cq.prp1 = ioq.qp.cq_phys.as_u64();
+            create_cq.cdw10 = (u32::from(ioq.qp.depth - 1) << 16) | u32::from(ioq.qp.qid);
+            create_cq.cdw11 = if ioq.msix_enabled {
+                (u32::from(ioq.qp.qid) << 16) | 0x3
+            } else {
+                0x1
+            };
+            self.admin.submit_and_wait(create_cq)?;
+
+            let mut create_sq = NvmeSqe::new(ADMIN_OP_CREATE_IO_SQ, 0);
+            create_sq.prp1 = ioq.qp.sq_phys.as_u64();
+            create_sq.cdw10 = (u32::from(ioq.qp.depth - 1) << 16) | u32::from(ioq.qp.qid);
+            create_sq.cdw11 = (u32::from(ioq.qp.qid) << 16) | 0x1;
+            self.admin.submit_and_wait(create_sq)?;
+        }
+
+        self.reset_count = self.reset_count.saturating_add(1);
+        Ok(())
     }
 }
 
